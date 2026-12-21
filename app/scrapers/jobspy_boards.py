@@ -64,10 +64,28 @@ def _map_locations(ctx: SourceContext) -> list[tuple[str, str]]:
         if "Europa" in ctx.regions:
             pairs.append(("Spain", "Spain"))
         if "LATAM" in ctx.regions:
-            pairs.extend([("Mexico", "Mexico"), ("Colombia", "Colombia")])
-        if "Norteamérica" in ctx.regions or "Worldwide" in ctx.regions or not ctx.regions:
+            pairs.extend([("Mexico", "Mexico"), ("Colombia", "Colombia"), ("Chile", "Chile")])
+        if "Norteamérica" in ctx.regions or "Worldwide" in ctx.regions:
             pairs.append(("United States", "USA"))
-    return pairs[:3]
+
+    # Si no marcó país ni región, elijo destinos según el idioma o las palabras clave
+    if not pairs:
+        kw_blob = " ".join(ctx.keywords).lower()
+        looks_spanish = ctx.language == "ES" or any(
+            w in kw_blob
+            for w in (
+                " de ", "analista", "tecnico", "técnico", "calidad", "soporte", "ventas",
+                "asistente", "programador", "desarrollador", "ingeniero", "teleoperador",
+                "remoto", "atencion", "atención", "administrativo", "auxiliar",
+            )
+        )
+        if looks_spanish:
+            pairs = [("Mexico", "Mexico"), ("Colombia", "Colombia"), ("Spain", "Spain"), ("Chile", "Chile")]
+        elif ctx.language == "EN":
+            pairs = [("United States", "USA")]
+        else:
+            pairs = [("United States", "USA"), ("Mexico", "Mexico"), ("Spain", "Spain")]
+    return pairs[:4]
 
 
 def _map_job_type(ctx: SourceContext) -> Optional[str]:
@@ -138,8 +156,8 @@ class _JobSpyBase(BaseScraper):
             for loc, country_indeed in locations:
                 for term in queries:
                     try:
-                        # Solo fuerzo is_remote=True si el usuario eligió exclusivamente Remoto (o no filtró)
-                        remote_only = (not ctx.work_modes) or (ctx.work_modes == ["Remoto"])
+                        # Solo fuerzo is_remote=True cuando el usuario marcó exclusivamente Remoto
+                        remote_only = ctx.work_modes == ["Remoto"]
                         kwargs: dict = dict(
                             site_name=[self.site_key],
                             search_term=term,
@@ -152,7 +170,8 @@ class _JobSpyBase(BaseScraper):
                         if self.site_key in ("indeed", "glassdoor"):
                             kwargs["country_indeed"] = country_indeed
                         if self.site_key == "google":
-                            kwargs["google_search_term"] = f"{term} remote {loc}"
+                            rem_word = " remote" if remote_only else ""
+                            kwargs["google_search_term"] = f"{term}{rem_word} {loc}"
                         if jtype and self.site_key != "google":
                             kwargs["job_type"] = jtype
 

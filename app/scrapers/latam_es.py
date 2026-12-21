@@ -110,8 +110,20 @@ class ComputrabajoScraper(BaseScraper):
         "Perú": "https://pe.computrabajo.com",
     }
 
-    def _fetch_one(self, country: str, base: str, pubdate: str, q: str) -> tuple[bool, list[JobIn]]:
-        url = f"{base}/trabajo-de-remoto?pubdate={pubdate}&q={quote_plus(q)}"
+    def _slugify(self, text: str) -> str:
+        from app.filters import strip_accents
+        import re
+        s = re.sub(r"[^a-z0-9]+", "-", strip_accents(text)).strip("-")
+        return s or "remoto"
+
+    def _fetch_one(self, country: str, base: str, pubdate: str, q: str, remote_only: bool) -> tuple[bool, list[JobIn]]:
+        slug = self._slugify(q)
+        # Uso la ruta real de búsqueda por cargo en Computrabajo (/trabajo-de-<cargo>);
+        # si el usuario pidió solo Remoto, combino con filtro de teletrabajo.
+        if remote_only and slug != "remoto":
+            url = f"{base}/trabajo-de-{slug}?pubdate={pubdate}&q={quote_plus(q + ' remoto')}"
+        else:
+            url = f"{base}/trabajo-de-{slug}?pubdate={pubdate}"
         r = http_get(url, timeout=10)
         if r.status_code != 200:
             return False, []
@@ -123,20 +135,24 @@ class ComputrabajoScraper(BaseScraper):
                 continue
             title = a.get_text(" ", strip=True)
             href = urljoin(base, a["href"].split("#")[0])
-            comp_el = art.select_one("a.fc_base.t_ellipsis") or art.select_one("p.fs16")
+            comp_el = art.select_one("a.fc_base.t_ellipsis") or art.select_one("p.fs16.fc_base")
             company = comp_el.get_text(" ", strip=True) if comp_el else f"Computrabajo {country}"
+            loc_el = art.select_one("p.fs16.fc_base.mt5 span") or art.select_one("p.fs16.fc_base.mt5")
+            loc_raw = loc_el.get_text(" ", strip=True) if loc_el else ""
+            loc_str = f"{loc_raw}, {country}" if loc_raw and country.lower() not in loc_raw.lower() else (loc_raw or country)
             date_el = art.select_one("p.fs13.fc_aux")
             date_txt = date_el.get_text(" ", strip=True) if date_el else ""
+            card_txt = art.get_text(" ", strip=True)
             jobs.append(
                 JobIn(
                     title=title,
                     company=company[:60],
-                    location=f"{country} (Remoto)",
+                    location=loc_str[:80],
                     source_id=self.id,
                     source_name=f"Computrabajo ({country})",
                     url=href,
                     posted_at=date_txt,
-                    description=art.get_text(" ", strip=True),
+                    description=card_txt,
                     tags=[country, "Computrabajo"],
                 )
             )
@@ -147,17 +163,20 @@ class ComputrabajoScraper(BaseScraper):
         if not selected:
             if "Europa" in ctx.regions and "LATAM" not in ctx.regions:
                 selected = ["España"]
+            elif "LATAM" in ctx.regions and "Europa" not in ctx.regions:
+                selected = ["Venezuela", "Colombia", "México", "Chile", "Argentina", "Perú"]
             else:
-                selected = ["Venezuela", "Chile", "España", "Colombia", "México"]
+                selected = ["Venezuela", "Colombia", "México", "Chile", "Argentina", "Perú", "España"]
 
         pubdate = "1" if (ctx.hours_old and ctx.hours_old <= 24) else ("3" if (ctx.hours_old and ctx.hours_old <= 72) else "7")
-        queries = ctx.keywords[:2] if ctx.keywords else ["remoto", "part time"]
-        tasks = [(c, self.COUNTRY_DOMAINS[c], pubdate, q) for c in selected[:4] for q in queries]
+        remote_only = ctx.work_modes == ["Remoto"]
+        queries = ctx.keywords[:2] if ctx.keywords else (["remoto", "part time"] if remote_only else ["remoto", "analista"])
+        tasks = [(c, self.COUNTRY_DOMAINS[c], pubdate, q, remote_only) for c in selected[:7] for q in queries]
 
         out: list[JobIn] = []
         any_ok = False
         last_err: Exception | None = None
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as ex:
             futs = [ex.submit(self._fetch_one, *t) for t in tasks]
             for fut in concurrent.futures.as_completed(futs):
                 try:
@@ -230,8 +249,9 @@ class AdzunaESScraper(BaseScraper):
 
     def fetch(self, ctx: SourceContext) -> list[JobIn]:
         pt_suffix = " media jornada" if "Part-Time" in ctx.modalities else ""
+        rem_suffix = " teletrabajo" if ctx.work_modes == ["Remoto"] else ""
         queries = (
-            [f"{k}{pt_suffix} teletrabajo" for k in ctx.keywords[:3]]
+            [f"{k}{pt_suffix}{rem_suffix}".strip() for k in ctx.keywords[:3]]
             if ctx.keywords
             else ["teletrabajo media jornada", "teleoperador teletrabajo media jornada", "remoto soporte"]
         )
@@ -257,15 +277,17 @@ class AdzunaESScraper(BaseScraper):
                         continue
                     title = h2a.get_text(" ", strip=True)
                     href = urljoin("https://www.adzuna.es", h2a.get("href", ""))
-                    parts = [p.strip() for p in art.get_text("\n", strip=True).split("\n") if p.strip()]
-                    company = parts[1][:50] if len(parts) > 1 else "Adzuna España"
-                    loc = parts[2][:50] if len(parts) > 2 else "España"
-                    desc = " ".join(parts)
+                    # Extraigo empresa y ubicación de sus contenedores propios para evitar cortar el título
+                    comp_el = art.select_one(".ui-company, [data-aid='company']")
+                    loc_el = art.select_one(".ui-location, [data-aid='location']")
+                    company = comp_el.get_text(" ", strip=True)[:50] if comp_el else "Adzuna España"
+                    loc = loc_el.get_text(" ", strip=True)[:50] if loc_el else "España"
+                    desc = art.get_text(" ", strip=True)
                     out.append(
                         JobIn(
                             title=title,
-                            company=company,
-                            location=f"{loc} (España)",
+                            company=company or "Adzuna España",
+                            location=f"{loc} (España)" if "españa" not in loc.lower() else loc,
                             source_id=self.id,
                             source_name=self.name,
                             url=href,
