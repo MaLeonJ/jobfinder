@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="es" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>JobFinder</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Barra superior -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark">JF</span>
+          <span id="brand-title">JobFinder</span>
+        </div>
+        <nav class="nav-tabs">
+          <button class="nav-tab active" data-view="search">
+            Buscador <span class="nav-badge" id="badge-search">0</span>
+          </button>
+          <button class="nav-tab" data-view="sources">
+            Fuentes <span class="nav-badge" id="badge-sources">0/0</span>
+          </button>
+          <button class="nav-tab" data-view="tracker">
+            Tracker <span class="nav-badge" id="badge-tracker">0</span>
+          </button>
+        </nav>
+      </div>
+      <div class="topbar-right">
+        <button class="btn btn-sm btn-theme" id="btn-theme-toggle" title="Cambiar entre modo claro y oscuro"></button>
+        <button class="btn btn-sm" id="btn-export-csv" title="Exportar vacantes filtradas a CSV">Exportar CSV</button>
+        <button class="btn btn-sm" id="btn-export-md" title="Exportar vacantes filtradas a Markdown">Exportar MD</button>
+        <button class="btn btn-sm" id="btn-seed-demo" title="Cargar vacantes de muestra para probar filtros">Datos demo</button>
+      </div>
+    </header>
+
+    <!-- Espacio principal -->
+    <div class="workspace">
+      <!-- Panel izquierdo de filtros -->
+      <aside class="sidebar">
+        <!-- Botón de buscar más arriba y con tono más claro -->
+        <div class="sidebar-top-action">
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-search-light btn-search-lg" id="btn-run-search" style="flex:1;">
+              Buscar en fuentes
+            </button>
+            <button class="btn btn-subtle" id="btn-reset-filters" title="Restablecer filtros">
+              Reset
+            </button>
+          </div>
+          <div class="source-mini-summary">
+            <span id="sidebar-sources-text">0 fuentes seleccionadas</span>
+            <button class="link-btn" id="btn-go-sources">Elegir páginas</button>
+          </div>
+        </div>
+
+        <div class="sidebar-scroll">
+          <!-- Palabras clave y modo excluyente -->
+          <div class="filter-group">
+            <div class="filter-label-row">
+              <span class="filter-label">Palabras clave</span>
+              <button class="link-btn" id="btn-clear-tags" style="display:none">Limpiar</button>
+            </div>
+            <div class="tag-input-row">
+              <input
+                type="text"
+                id="input-include-tag"
+                class="input"
+                placeholder="Ej: C#, C++, Python, ventas..."
+              />
+              <button class="btn btn-sm" id="btn-add-include-tag">+</button>
+            </div>
+            <div class="chips-wrap" id="include-chips"></div>
+
+            <div class="exclusive-box">
+              <label class="checkbox-row">
+                <input type="checkbox" id="chk-exclusive-tags" />
+                <span>Modo excluyente</span>
+              </label>
+              <div class="exclusive-hint" id="exclusive-hint">
+                Desactivado: muestra vacantes con cualquiera de las palabras.
+              </div>
+            </div>
+          </div>
+
+          <!-- Palabras a excluir -->
+          <div class="filter-group">
+            <span class="filter-label">Excluir palabras</span>
+            <div class="tag-input-row">
+              <input
+                type="text"
+                id="input-exclude-tag"
+                class="input"
+                placeholder="Ej: presencial, comisión..."
+              />
+              <button class="btn btn-sm" id="btn-add-exclude-tag">+</button>
+            </div>
+            <div class="chips-wrap" id="exclude-chips"></div>
+          </div>
+
+          <!-- Fecha publicación -->
+          <div class="filter-group">
+            <span class="filter-label">Fecha publicación</span>
+            <div class="segmented" id="seg-time">
+              <button class="seg-btn" data-val="24h">24h</button>
+              <button class="seg-btn active" data-val="48h">48h</button>
+              <button class="seg-btn" data-val="72h">72h</button>
+              <button class="seg-btn" data-val="7d">7d</button>
+              <button class="seg-btn" data-val="all">Todas</button>
+            </div>
+          </div>
+
+          <!-- Horario -->
+          <div class="filter-group">
+            <span class="filter-label">Horario</span>
+            <div class="pill-grid" id="pills-modality">
+              <button class="toggle-pill" data-val="Part-Time">Part-Time</button>
+              <button class="toggle-pill" data-val="Flexible">Flexible</button>
+              <button class="toggle-pill" data-val="Full-Time">Full-Time</button>
+              <button class="toggle-pill" data-val="Contrato">Contrato</button>
+              <button class="toggle-pill" data-val="Fin de semana">Fin de semana</button>
+            </div>
+          </div>
+
+          <!-- Modalidad (Remoto / Híbrido / En sitio) -->
+          <div class="filter-group">
+            <span class="filter-label">Modalidad</span>
+            <div class="pill-grid" id="pills-work-mode">
+              <button class="toggle-pill" data-val="Remoto">Remoto</button>
+              <button class="toggle-pill" data-val="Híbrido">Híbrido</button>
+              <button class="toggle-pill" data-val="En sitio">En sitio</button>
+            </div>
+          </div>
+
+          <!-- Idioma -->
+          <div class="filter-group">
+            <span class="filter-label">Idioma</span>
+            <div class="segmented" id="seg-language">
+              <button class="seg-btn active" data-val="Ambos">Ambos</button>
+              <button class="seg-btn" data-val="ES">ES</button>
+              <button class="seg-btn" data-val="EN">EN</button>
+            </div>
+          </div>
+
+          <!-- Regiones -->
+          <div class="filter-group">
+            <span class="filter-label">Región</span>
+            <div class="pill-grid" id="pills-region">
+              <button class="toggle-pill" data-val="Worldwide">Worldwide</button>
+              <button class="toggle-pill" data-val="LATAM">LATAM</button>
+              <button class="toggle-pill" data-val="Norteamérica">Norteamérica</button>
+              <button class="toggle-pill" data-val="Europa">Europa</button>
+            </div>
+          </div>
+
+          <!-- Países y sub-región específica para Estados Unidos -->
+          <div class="filter-group">
+            <details class="country-details" id="details-countries">
+              <summary>Países específicos (<span id="country-count">0</span>)</summary>
+              <div class="pill-grid" id="pills-country"></div>
+              <div class="subregion-box" id="us-subregion-box" style="display:none;">
+                <div class="filter-label-row" style="margin-bottom:6px;">
+                  <span class="filter-label">Región de Estados Unidos</span>
+                  <button class="link-btn" id="btn-clear-us-sub" style="display:none;">Limpiar</button>
+                </div>
+                <div class="pill-grid" id="pills-us-subregion"></div>
+              </div>
+            </details>
+          </div>
+
+          <!-- Presets -->
+          <div class="filter-group">
+            <span class="filter-label">Búsquedas guardadas (Presets)</span>
+            <div class="tag-input-row">
+              <input type="text" id="input-preset-name" class="input" placeholder="Nombre del preset..." />
+              <button class="btn btn-sm" id="btn-save-preset">Guardar</button>
+            </div>
+            <div class="presets-list" id="presets-list"></div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Contenido principal -->
+      <main class="main-content">
+        <!-- Progreso de búsqueda -->
+        <div class="progress-banner" id="progress-banner">
+          <div class="progress-top">
+            <span id="progress-label">Buscando vacantes...</span>
+            <span id="progress-stats" style="font-family:var(--font-mono); font-size:12px; color:var(--text-secondary);"></span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progress-fill"></div>
+          </div>
+          <div class="progress-sources" id="progress-sources"></div>
+        </div>
+
+        <!-- Vista: Buscador -->
+        <section class="view-panel active" id="view-search">
+          <div class="content-toolbar">
+            <div class="toolbar-left">
+              <input
+                type="text"
+                id="input-quick-search"
+                class="input quick-search"
+                placeholder="Filtro rápido en resultados..."
+              />
+              <label class="checkbox-row" style="font-weight:400;">
+                <input type="checkbox" id="chk-hide-discarded" checked />
+                <span>Ocultar descartadas</span>
+              </label>
+              <label class="checkbox-row" style="font-weight:400;">
+                <input type="checkbox" id="chk-only-selected-sources" />
+                <span>Solo fuentes marcadas</span>
+              </label>
+            </div>
+            <div class="toolbar-right">
+              <span class="result-count" id="result-count">0 vacantes</span>
+            </div>
+          </div>
+          <div class="table-scroll" id="jobs-container"></div>
+        </section>
+
+        <!-- Vista: Fuentes -->
+        <section class="view-panel" id="view-sources">
+          <div class="content-toolbar">
+            <div class="toolbar-left">
+              <button class="btn btn-sm" id="btn-select-all-sources">Seleccionar todas</button>
+              <button class="btn btn-sm" id="btn-deselect-all-sources">Deseleccionar todas</button>
+              <button class="btn btn-search-light btn-sm" id="btn-check-health">Verificar disponibilidad</button>
+            </div>
+            <div class="toolbar-right">
+              <span class="result-count" id="sources-summary-count">Cargando fuentes...</span>
+            </div>
+          </div>
+          <div class="sources-body" id="sources-container"></div>
+        </section>
+
+        <!-- Vista: Tracker -->
+        <section class="view-panel" id="view-tracker">
+          <div class="tracker-kpi-bar" id="tracker-kpis"></div>
+          <div class="table-scroll" id="tracker-container"></div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal de confirmación al guardar o postular (con nota opcional y fecha automática) -->
+  <div class="modal-backdrop" id="confirm-backdrop">
+    <div class="confirm-modal">
+      <div class="confirm-header">
+        <div class="confirm-title" id="confirm-title">Confirmar acción</div>
+        <div class="confirm-sub" id="confirm-sub"></div>
+      </div>
+      <div class="confirm-body">
+        <div class="confirm-date-info" id="confirm-date-info"></div>
+
+        <!-- Campo opcional de CV (solo visible si ENABLE_CV está activo en app/main.py) -->
+        <div class="filter-group" id="confirm-cv-group" style="display:none;">
+          <label class="filter-label" for="confirm-cv">CV utilizado (opcional)</label>
+          <input type="text" id="confirm-cv" class="input" list="cv-datalist" placeholder="Ej: CV Backend Python" />
+          <datalist id="cv-datalist"></datalist>
+        </div>
+
+        <div class="filter-group">
+          <label class="filter-label" for="confirm-note">¿Quieres agregar una nota? (opcional)</label>
+          <textarea id="confirm-note" class="textarea" rows="3" placeholder="Contacto, detalles de la oferta, enlace de seguimiento..."></textarea>
+        </div>
+      </div>
+      <div class="confirm-footer">
+        <button class="btn" id="btn-confirm-cancel">Cancelar</button>
+        <button class="btn btn-primary" id="btn-confirm-ok">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Aviso flotante -->
+  <div class="toast" id="toast"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
