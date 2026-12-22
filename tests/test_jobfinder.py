@@ -157,6 +157,23 @@ def test_time_windows_modalities_regions_and_languages():
     )
     assert bad_date_job["posted_at"].startswith("202")
     assert bad_date_job["posted_at"].endswith("Z")
+    assert bad_date_job["date_estimated"] is True
+
+    # Verifico fechas escritas con meses en español (ej. Chiletrabajos: "15 de Diciembre de 2026")
+    es_date_job = enrich_job(
+        JobIn(
+            title="Analista de Calidad",
+            company="Empresa CL",
+            location="Chile",
+            source_id="chiletrabajos",
+            source_name="Chiletrabajos",
+            url="https://example.com/es-date",
+            posted_at="15 de Diciembre de 2026",
+            description="Analista de calidad en Santiago, 15 de Diciembre de 2026.",
+        )
+    )
+    assert es_date_job["posted_at"] == "2026-12-15T00:00:00Z"
+    assert es_date_job["date_estimated"] is False
 
     # Invariante matemática: todo lo que sale en 24h TIENE que salir también en 48h, 72h y 7d
     u24 = {j["url"] for j in jobs if matches_filter(j, FilterRequest(time_window="24h"))}

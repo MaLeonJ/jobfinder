@@ -79,6 +79,7 @@ class JobOut(BaseModel):
     url: str
     salary: str
     posted_at: str
+    date_estimated: bool = False
     description: str
     tags: list[str]
     status: str

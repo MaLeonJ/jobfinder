@@ -54,6 +54,21 @@ function todayLocalISO() {
   return `${y}-${m}-${day}`;
 }
 
+// Convierte fechas UTC con hora real a fecha local del usuario (evita mostrar "mañana" tras las 8 PM);
+// si la fuente solo dio el día (T00:00:00Z), conserva ese día exacto.
+function formatJobDate(isoStr) {
+  if (!isoStr) return "Sin fecha";
+  if (isoStr.endsWith("T00:00:00Z") || isoStr.length === 10) {
+    return isoStr.slice(0, 10);
+  }
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return isoStr.slice(0, 10);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 let toastTimer = null;
 function showToast(msg) {
   const el = $("toast");
@@ -389,7 +404,8 @@ async function queryJobs() {
 }
 
 function buildExpandRowHTML(j) {
-  const dateStr = (j.posted_at || "").slice(0, 10);
+  const dateStr = formatJobDate(j.posted_at);
+  const dateDisplay = j.date_estimated ? `Sin fecha en el portal (vista ${dateStr})` : dateStr;
   const techTagsHtml = (j.tags || []).length
     ? `<div class="tech-tags-row">
         <span style="font-size:11.5px; color:var(--text-secondary); font-weight:600;">Detectado:</span>
@@ -410,7 +426,7 @@ function buildExpandRowHTML(j) {
       <td colspan="5">
         <div class="expand-panel">
           <div class="expand-meta-grid">
-            <span><strong>Publicada:</strong> ${escapeHtml(dateStr || "Sin fecha")}</span>
+            <span><strong>Publicada:</strong> ${escapeHtml(dateDisplay)}</span>
             <span><strong>Modalidad:</strong> ${escapeHtml(j.work_mode || "Remoto")}</span>
             <span><strong>Región:</strong> ${escapeHtml(j.region)} (${escapeHtml(j.country)})</span>
             <span><strong>Idioma:</strong> ${escapeHtml(j.language)}</span>
@@ -439,7 +455,10 @@ function buildExpandRowHTML(j) {
 
 function buildMainRowHTML(j, isTrackerView) {
   const isExpanded = state.expandedIds.has(j.id);
-  const dateStr = (j.posted_at || "").slice(0, 10);
+  const dateStr = formatJobDate(j.posted_at);
+  const dateRowHtml = j.date_estimated
+    ? `<div style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);" title="El portal no incluyó fecha; se muestra el día en que se detectó">vista ${escapeHtml(dateStr)}</div>`
+    : `<div style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">${escapeHtml(dateStr)}</div>`;
   const modsHtml = (j.modalities || [])
     .map((m) => `<span class="badge">${escapeHtml(m)}</span>`)
     .join("");
@@ -454,7 +473,7 @@ function buildMainRowHTML(j, isTrackerView) {
       </td>`
     : `<td>
         <div style="font-size:12px;">${escapeHtml(j.source_name)}</div>
-        <div style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">${escapeHtml(dateStr)}</div>
+        ${dateRowHtml}
         ${j.salary ? `<div style="font-size:11.5px; color:var(--ok-text); margin-top:2px;">${escapeHtml(j.salary)}</div>` : ""}
       </td>`;
 

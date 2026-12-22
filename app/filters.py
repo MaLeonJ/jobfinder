@@ -102,6 +102,24 @@ REL_DATE_RE = re.compile(
 )
 EXPLICIT_ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 EXPLICIT_DMY_DATE_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(20\d{2})\b")
+SPANISH_MONTHS = {
+    "ene": 1, "enero": 1,
+    "feb": 2, "febrero": 2,
+    "mar": 3, "marzo": 3,
+    "abr": 4, "abril": 4,
+    "may": 5, "mayo": 5,
+    "jun": 6, "junio": 6,
+    "jul": 7, "julio": 7,
+    "ago": 8, "agosto": 8,
+    "sep": 9, "sept": 9, "septiembre": 9, "setiembre": 9,
+    "oct": 10, "octubre": 10,
+    "nov": 11, "noviembre": 11,
+    "dic": 12, "diciembre": 12,
+}
+SPANISH_DATE_RE = re.compile(
+    r"\b(\d{1,2})\s+(?:de\s+)?(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|setiembre|octubre|noviembre|diciembre|ene|feb|mar|abr|may|jun|jul|ago|sept?|oct|nov|dic)\.?(?:\s+de|\s*,)?\s+(20\d{2})\b",
+    re.I,
+)
 
 # Patrones precisos de tecnologías/roles para auto-etiquetado y separación limpia (C#, C++, .NET, etc.)
 AUTO_TAG_RULES: list[tuple[str, re.Pattern[str]]] = [
@@ -317,20 +335,20 @@ def to_utc_iso(val: dt.datetime) -> str:
     return utc_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _clamp_date(parsed: dt.datetime, now: dt.datetime) -> dt.datetime:
-    """Descarta fechas imposibles (futuras o anteriores a 2018) que suelen venir de números de salario."""
+def _clamp_date(parsed: dt.datetime, now: dt.datetime) -> tuple[dt.datetime, bool]:
+    """Descarta fechas imposibles (futuras o anteriores a 2018); devuelve (fecha, fue_estimada)."""
     if parsed > now + dt.timedelta(hours=2):
-        return now
+        return now, True
     if parsed.year < 2018:
-        return now
-    return parsed
+        return now, True
+    return parsed, False
 
 
-def parse_any_date(val: Any) -> dt.datetime:
-    """Convierte cualquier fecha (ISO, timestamp Unix, RSS o texto relativo) a UTC válido."""
+def parse_any_date_with_flag(val: Any) -> tuple[dt.datetime, bool]:
+    """Convierte cualquier fecha a UTC válido e indica si tuvo que estimarse (True = portal sin fecha)."""
     now = dt.datetime.now(dt.timezone.utc)
     if val is None or val == "":
-        return now
+        return now, True
     if isinstance(val, dt.datetime):
         d = val.astimezone(dt.timezone.utc) if val.tzinfo else val.replace(tzinfo=dt.timezone.utc)
         return _clamp_date(d, now)
@@ -343,11 +361,11 @@ def parse_any_date(val: Any) -> dt.datetime:
                 ts /= 1000.0
             return _clamp_date(dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc), now)
         except Exception:
-            return now
+            return now, True
 
     s = str(val).strip()
     if not s or s.lower() in ("nan", "none", "null"):
-        return now
+        return now, True
 
     if len(s) >= 19 and s[4] == "-" and s[7] == "-":
         try:
@@ -368,25 +386,37 @@ def parse_any_date(val: Any) -> dt.datetime:
             pass
 
     low = strip_accents(s)
+
+    # Fechas con meses en español (ej. "15 de Diciembre de 2026" en Chiletrabajos o portales hispanos)
+    m_es = SPANISH_DATE_RE.search(low)
+    if m_es:
+        try:
+            day = int(m_es.group(1))
+            month = SPANISH_MONTHS[m_es.group(2).lower()]
+            year = int(m_es.group(3))
+            return _clamp_date(dt.datetime(year, month, day, tzinfo=dt.timezone.utc), now)
+        except (ValueError, KeyError):
+            pass
+
     if any(w in low for w in ("hoy", "today", "just now", "recien", "ahora")):
-        return now
+        return now, False
     if "ayer" in low or "yesterday" in low:
-        return now - dt.timedelta(days=1)
+        return now - dt.timedelta(days=1), False
 
     m = REL_DATE_RE.search(low)
     if m:
         num = int(m.group(1))
         unit = m.group(2)
         if unit.startswith("min"):
-            return now - dt.timedelta(minutes=num)
+            return now - dt.timedelta(minutes=num), False
         if unit.startswith(("hor", "hour", "hr")):
-            return now - dt.timedelta(hours=num)
+            return now - dt.timedelta(hours=num), False
         if unit.startswith(("di", "day")):
-            return now - dt.timedelta(days=num)
+            return now - dt.timedelta(days=num), False
         if unit.startswith(("sem", "week")):
-            return now - dt.timedelta(weeks=num)
+            return now - dt.timedelta(weeks=num), False
         if unit.startswith(("mes", "month")):
-            return now - dt.timedelta(days=num * 30)
+            return now - dt.timedelta(days=num * 30), False
 
     if len(s) > 45:
         m_iso = EXPLICIT_ISO_DATE_RE.search(s)
@@ -404,14 +434,20 @@ def parse_any_date(val: Any) -> dt.datetime:
                 )
             except ValueError:
                 pass
-        return now
+        return now, True
 
     try:
         parsed = dateutil_parser.parse(s, fuzzy=False)
         d = parsed.astimezone(dt.timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
         return _clamp_date(d, now)
     except Exception:
-        return now
+        return now, True
+
+
+def parse_any_date(val: Any) -> dt.datetime:
+    """Atajo que devuelve solo el datetime UTC."""
+    d, _ = parse_any_date_with_flag(val)
+    return d
 
 
 def detect_modalities(title: str, job_type_raw: str, description: str) -> list[str]:
@@ -513,7 +549,12 @@ def enrich_job(raw: JobIn) -> dict[str, Any]:
     clean_company = WS_RE.sub(" ", html.unescape(raw.company or "Confidencial")).strip() or "Confidencial"
     clean_loc = WS_RE.sub(" ", html.unescape(raw.location or "Worldwide")).strip() or "Worldwide"
     clean_desc = clean_html(raw.description, max_len=1600)
-    posted_dt = parse_any_date(raw.posted_at)
+    posted_dt, date_estimated = parse_any_date_with_flag(raw.posted_at)
+    # Si posted_at no trajo fecha, intento rescatarla de la descripción (ej. fechas en español)
+    if date_estimated and clean_desc:
+        alt_dt, alt_est = parse_any_date_with_flag(clean_desc)
+        if not alt_est:
+            posted_dt, date_estimated = alt_dt, False
     modalities = detect_modalities(clean_title, raw.job_type_raw, clean_desc)
     work_mode = detect_work_mode(clean_title, clean_loc, clean_desc, raw.source_id)
     language = detect_language(clean_title, clean_desc, raw.source_id)
@@ -537,6 +578,7 @@ def enrich_job(raw: JobIn) -> dict[str, Any]:
         "url": raw.url.strip(),
         "salary": (raw.salary or "").strip()[:80],
         "posted_at": to_utc_iso(posted_dt),
+        "date_estimated": date_estimated,
         "description": clean_desc,
         "tags": tags_final,
         "search_blob": build_search_blob(clean_title, clean_company, clean_loc, clean_desc, tags_final),

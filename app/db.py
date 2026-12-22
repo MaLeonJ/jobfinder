@@ -16,6 +16,7 @@ from app.filters import (
     detect_work_mode,
     extract_auto_tags,
     parse_any_date,
+    parse_any_date_with_flag,
     to_utc_iso,
 )
 from app.models import FilterRequest, VALID_STATUSES
@@ -60,6 +61,7 @@ class Database:
                     url TEXT NOT NULL,
                     salary TEXT DEFAULT '',
                     posted_at TEXT NOT NULL,
+                    date_estimated INTEGER NOT NULL DEFAULT 0,
                     description TEXT DEFAULT '',
                     tags_json TEXT DEFAULT '[]',
                     search_blob TEXT DEFAULT '',
@@ -113,6 +115,8 @@ class Database:
             if "work_mode" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN work_mode TEXT NOT NULL DEFAULT ''")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_work_mode ON jobs(work_mode)")
+            if "date_estimated" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN date_estimated INTEGER NOT NULL DEFAULT 0")
 
             # Relleno work_mode analizando título, ubicación y descripción de vacantes ya guardadas
             missing_wm = conn.execute(
@@ -183,6 +187,7 @@ class Database:
             "url": row["url"],
             "salary": row["salary"] or "",
             "posted_at": row["posted_at"],
+            "date_estimated": bool(row["date_estimated"]) if "date_estimated" in row.keys() else False,
             "description": row["description"] or "",
             "tags": json.loads(row["tags_json"] or "[]"),
             "status": row["status"],
@@ -246,6 +251,7 @@ class Database:
                             j["url"],
                             j["salary"],
                             j["posted_at"],
+                            1 if j.get("date_estimated") else 0,
                             j["description"],
                             json.dumps(j["tags"], ensure_ascii=False),
                             blob,
@@ -265,9 +271,9 @@ class Database:
                     INSERT INTO jobs (
                         id, title, company, location, region, country, language,
                         modalities_json, work_mode, source_id, source_name, url, salary,
-                        posted_at, description, tags_json, search_blob,
+                        posted_at, date_estimated, description, tags_json, search_blob,
                         status, cv_used, notes, followup_date, first_seen_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Nueva', '', '', '', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Nueva', '', '', '', ?, ?)
                     """,
                     to_insert,
                 )
@@ -362,10 +368,10 @@ class Database:
         return (int(total_in_db), matched)
 
     def reanalyze_all_jobs(self) -> int:
-        """Reanaliza tecnologías, país/región y search_blob de todas las vacantes ya guardadas."""
+        """Reanaliza tecnologías, país/región, fechas en español y date_estimated de todas las vacantes guardadas."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, title, company, location, description, tags_json, source_id FROM jobs"
+                "SELECT id, title, company, location, description, tags_json, source_id, posted_at, first_seen_at FROM jobs"
             ).fetchall()
             updates = []
             for r in rows:
@@ -375,10 +381,34 @@ class Database:
                 region, country = detect_region_and_country(r["location"], desc, r["source_id"])
                 work_mode = detect_work_mode(r["title"], r["location"], desc, r["source_id"])
                 blob = build_search_blob(r["title"], r["company"], r["location"], desc, new_tags)
-                updates.append((region, country, work_mode, json.dumps(new_tags, ensure_ascii=False), blob, r["id"]))
+
+                posted_iso = r["posted_at"]
+                first_seen = r["first_seen_at"] or ""
+                date_est = 0
+                # Si la fecha coincidía al minuto con first_seen_at, intento rescatar fecha real de la descripción
+                if posted_iso[:16] == first_seen[:16]:
+                    alt_dt, alt_est = parse_any_date_with_flag(desc)
+                    if not alt_est:
+                        posted_iso = to_utc_iso(alt_dt)
+                        date_est = 0
+                    else:
+                        date_est = 1
+
+                updates.append(
+                    (
+                        region,
+                        country,
+                        work_mode,
+                        posted_iso,
+                        date_est,
+                        json.dumps(new_tags, ensure_ascii=False),
+                        blob,
+                        r["id"],
+                    )
+                )
             if updates:
                 conn.executemany(
-                    "UPDATE jobs SET region = ?, country = ?, work_mode = ?, tags_json = ?, search_blob = ? WHERE id = ?",
+                    "UPDATE jobs SET region = ?, country = ?, work_mode = ?, posted_at = ?, date_estimated = ?, tags_json = ?, search_blob = ? WHERE id = ?",
                     updates,
                 )
         return len(updates)
