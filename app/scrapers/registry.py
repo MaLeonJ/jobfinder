@@ -6,6 +6,7 @@ import concurrent.futures
 import threading
 from typing import Any
 
+from app.classifier import normalize_company
 from app.db import Database
 from app.filters import enrich_job
 from app.models import SourceInfo
@@ -201,13 +202,19 @@ class SearchOrchestrator:
             raw_jobs = scraper.fetch(ctx)
             return sid, raw_jobs
 
+        priors_map = self.db.get_company_priors_map()
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as ex:
             futs = {ex.submit(_exec_one, sid): sid for sid in source_ids}
             for fut in concurrent.futures.as_completed(futs):
                 sid = futs[fut]
                 try:
                     _, raw_jobs = fut.result()
-                    enriched = [enrich_job(j) for j in raw_jobs if j.title and j.url]
+                    enriched = [
+                        enrich_job(j, company_prior=priors_map.get(normalize_company(j.company)))
+                        for j in raw_jobs
+                        if j.title and j.url
+                    ]
                     inserted, _ = self.db.upsert_jobs(enriched)
                     total_raw += len(enriched)
                     total_new += inserted

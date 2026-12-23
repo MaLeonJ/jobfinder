@@ -12,10 +12,13 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from app.classifier import ml_capabilities
+from app.classifier.verifier import verify_job_url
 from app.db import Database
 from app.exporters import export_csv, export_markdown
 from app.filters import WINDOW_HOURS
 from app.models import (
+    FeedbackRequest,
     FilterRequest,
     PresetCreateRequest,
     SearchRunRequest,
@@ -75,6 +78,7 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             "statuses": list(VALID_STATUSES),
             "enable_cv": ENABLE_CV,
             "cv_suggestions": CV_SUGGESTIONS,
+            "ml_capabilities": ml_capabilities(),
         }
 
     @app.get("/api/sources")
@@ -147,6 +151,42 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         if updated is None:
             raise HTTPException(status_code=404, detail="Vacante no encontrada")
         return updated
+
+    @app.post("/api/jobs/{job_id}/verify")
+    def verify_job_endpoint(job_id: str):
+        job = db.get_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Vacante no encontrada")
+        prior = db.get_company_prior(job.get("company") or "")
+        ver = verify_job_url(job, company_prior=prior)
+        if not ver.get("verified"):
+            return {"verified": False, "error": ver.get("error", "No se pudo verificar"), "job": job}
+        updated = db.apply_verified_job(job_id, ver)
+        return {
+            "verified": True,
+            "verified_source": ver.get("verified_source", "full_html"),
+            "job": updated or job,
+        }
+
+    @app.post("/api/jobs/{job_id}/feedback")
+    def submit_job_feedback(job_id: str, req: FeedbackRequest):
+        try:
+            updated = db.save_user_feedback(
+                job_id=job_id,
+                field=req.field,
+                correct_value=req.correct_value,
+                reason=req.reason,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Vacante no encontrada")
+        return {"saved": True, "feedback_total": db.get_feedback_count(), "job": updated}
+
+    @app.post("/api/reanalyze")
+    def reanalyze_database():
+        stats = db.reanalyze_all_jobs()
+        return {"reanalyzed": True, **stats}
 
     @app.get("/api/stats")
     def get_stats():

@@ -218,12 +218,16 @@ class ChiletrabajosScraper(BaseScraper):
                         continue
                     metas = [m.get_text(" ", strip=True) for m in it.select("h3.meta")]
                     dt_txt = metas[1] if len(metas) > 1 else ""
-                    company = metas[0].split(",")[0][:50] if metas else "Chiletrabajos"
+                    meta0_parts = [p.strip() for p in (metas[0].split(",") if metas else []) if p.strip()]
+                    company = meta0_parts[0][:50] if meta0_parts else "Chiletrabajos"
+                    # Extraigo la ciudad/región real sin hardcodear "(Remoto)" en ofertas presenciales
+                    city = meta0_parts[1][:45] if len(meta0_parts) > 1 else ""
+                    loc_str = f"{city}, Chile" if city and "chile" not in city.lower() else (city or "Chile")
                     out.append(
                         JobIn(
                             title=a.get_text(" ", strip=True),
                             company=company,
-                            location="Chile (Remoto)",
+                            location=loc_str,
                             source_id=self.id,
                             source_name=self.name,
                             url=a["href"],
@@ -387,7 +391,15 @@ class InfoEmpleoScraper(BaseScraper):
                     href = urljoin("https://www.infoempleo.com", a.get("href", ""))
                     comp_el = card.select_one("p.block.ellipsis, .company")
                     company = comp_el.get_text(" ", strip=True)[:50] if comp_el else "InfoEmpleo"
-                    txt = card.get_text(" ", strip=True)
+                    # Evito absorber otras ofertas que vienen pegadas en el mismo contenedor HTML
+                    import re
+                    raw_txt = card.get_text(" ", strip=True)
+                    m_next = re.search(
+                        r"\bHace\s+\d+\s+(?:minutos?|horas?|d[ií]as?|semanas?)(?:\s*\(Actualizada\))?\b",
+                        raw_txt,
+                        re.I,
+                    )
+                    txt = raw_txt[: m_next.end()].strip() if m_next else raw_txt
                     out.append(
                         JobIn(
                             title=title,

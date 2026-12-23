@@ -12,9 +12,13 @@ from typing import Any, Optional
 
 from dateutil import parser as dateutil_parser
 
+from app.classifier import classify_job, compute_content_hash
+from app.classifier.scoring import classify_modalities as _classify_modalities_v2
+from app.classifier.scoring import classify_work_mode as _classify_work_mode_v2
 from app.models import FilterRequest, JobIn
 
 TAG_STRIP_RE = re.compile(r"<[^>]+>")
+CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
 WS_RE = re.compile(r"\s+")
 
 # Detección de horario (jornada)
@@ -306,11 +310,12 @@ def extract_auto_tags(title: str, description: str, raw_tags: list[str]) -> list
     return found[:10]
 
 
-def clean_html(raw: str, max_len: int = 1600) -> str:
-    """Limpia etiquetas HTML de las descripciones y recorta si son muy largas."""
+def clean_html(raw: str, max_len: int = 2400) -> str:
+    """Limpia etiquetas HTML y CDATA de las descripciones y recorta si son muy largas."""
     if not raw:
         return ""
-    txt = html.unescape(TAG_STRIP_RE.sub(" ", str(raw)))
+    txt = CDATA_RE.sub(r"\1", str(raw))
+    txt = html.unescape(TAG_STRIP_RE.sub(" ", txt))
     txt = WS_RE.sub(" ", txt).strip()
     if len(txt) > max_len:
         return txt[: max_len - 3].rstrip() + "..."
@@ -451,41 +456,23 @@ def parse_any_date(val: Any) -> dt.datetime:
 
 
 def detect_modalities(title: str, job_type_raw: str, description: str) -> list[str]:
-    blob = f"{title} {job_type_raw} {description[:1000]}"
-    found: list[str] = []
-    if PART_TIME_RE.search(blob):
-        found.append("Part-Time")
-    if WEEKEND_RE.search(blob):
-        found.append("Fin de semana")
-    if FLEXIBLE_RE.search(blob):
-        found.append("Flexible")
-    if CONTRACT_RE.search(blob):
-        found.append("Contrato")
-    if FULL_TIME_RE.search(blob):
-        found.append("Full-Time")
-    if not found:
-        found.append("Full-Time")
-    return found
+    mods, _, _, _ = _classify_modalities_v2(
+        title=title,
+        job_type_raw=job_type_raw,
+        description=description,
+    )
+    return mods
 
 
 def detect_work_mode(title: str, location: str, description: str, source_id: str) -> str:
-    """Detecta Remoto, Híbrido o En sitio revisando título, ubicación y descripción completa."""
-    head = f"{title} {location}"
-    full = f"{head} {description}"
-
-    if HYBRID_RE.search(full):
-        return "Híbrido"
-    if ONSITE_WORK_RE.search(head) and not REMOTE_WORK_RE.search(head):
-        return "En sitio"
-    if REMOTE_WORK_RE.search(full):
-        return "Remoto"
-    if ONSITE_WORK_RE.search(full):
-        return "En sitio"
-    if source_id in REMOTE_ONLY_SOURCES:
-        return "Remoto"
-    if re.search(r"\b(worldwide|anywhere|global)\b", location or "", re.I):
-        return "Remoto"
-    return "En sitio"
+    """Detecta Remoto, Híbrido o En sitio revisando contexto, negaciones y metadatos."""
+    wm, _, _, _, _ = _classify_work_mode_v2(
+        title=title,
+        location=location,
+        description=description,
+        source_id=source_id,
+    )
+    return wm
 
 
 def detect_language(title: str, description: str, source_id: str) -> str:
@@ -543,23 +530,36 @@ def detect_region_and_country(location: str, description: str, source_id: str) -
     return ("Worldwide", "Global")
 
 
-def enrich_job(raw: JobIn) -> dict[str, Any]:
-    """Normaliza una vacante cruda, extrae etiquetas técnicas y precalcula su índice de texto."""
-    clean_title = WS_RE.sub(" ", html.unescape(raw.title or "")).strip()
+def enrich_job(raw: JobIn, company_prior: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Normaliza una vacante cruda, detecta modalidad/horario/tecnologías y precalcula su índice de texto."""
+    raw_title = CDATA_RE.sub(r"\1", raw.title or "")
+    clean_title = WS_RE.sub(" ", html.unescape(raw_title)).strip()
     clean_company = WS_RE.sub(" ", html.unescape(raw.company or "Confidencial")).strip() or "Confidencial"
     clean_loc = WS_RE.sub(" ", html.unescape(raw.location or "Worldwide")).strip() or "Worldwide"
-    clean_desc = clean_html(raw.description, max_len=1600)
+    clean_desc = clean_html(raw.description, max_len=2400)
+    clean_salary = (raw.salary or "").strip()[:80]
     posted_dt, date_estimated = parse_any_date_with_flag(raw.posted_at)
     # Si posted_at no trajo fecha, intento rescatarla de la descripción (ej. fechas en español)
     if date_estimated and clean_desc:
         alt_dt, alt_est = parse_any_date_with_flag(clean_desc)
         if not alt_est:
             posted_dt, date_estimated = alt_dt, False
-    modalities = detect_modalities(clean_title, raw.job_type_raw, clean_desc)
-    work_mode = detect_work_mode(clean_title, clean_loc, clean_desc, raw.source_id)
+
+    cls = classify_job(
+        title=clean_title,
+        location=clean_loc,
+        description=clean_desc,
+        source_id=raw.source_id,
+        job_type_raw=raw.job_type_raw,
+        salary=clean_salary,
+        raw_is_remote=raw.raw_is_remote,
+        jsonld_meta=raw.jsonld_meta,
+        company_prior=company_prior,
+    )
     language = detect_language(clean_title, clean_desc, raw.source_id)
     region, country = detect_region_and_country(clean_loc, clean_desc, raw.source_id)
     job_id = compute_job_id(raw.url, clean_title, clean_company)
+    content_hash = compute_content_hash(clean_company, clean_title)
     now_iso = to_utc_iso(dt.datetime.now(dt.timezone.utc))
     tags_final = extract_auto_tags(clean_title, clean_desc, raw.tags or [])
 
@@ -571,12 +571,16 @@ def enrich_job(raw: JobIn) -> dict[str, Any]:
         "region": region,
         "country": country,
         "language": language,
-        "modalities": modalities,
-        "work_mode": work_mode,
+        "modalities": cls.modalities,
+        "work_mode": cls.work_mode,
+        "work_mode_confidence": cls.work_mode_confidence,
+        "modality_confidence": cls.modality_confidence,
+        "classification_meta": cls.to_meta(),
+        "content_hash": content_hash,
         "source_id": raw.source_id,
         "source_name": raw.source_name,
         "url": raw.url.strip(),
-        "salary": (raw.salary or "").strip()[:80],
+        "salary": clean_salary,
         "posted_at": to_utc_iso(posted_dt),
         "date_estimated": date_estimated,
         "description": clean_desc,
@@ -665,6 +669,8 @@ class CompiledFilter:
         self.include_terms = tuple(c for c in (_compile_term(t) for t in (flt.include_tags or [])) if c is not None)
         self.exclusive_tags = flt.exclusive_tags
         self.exclude_terms = tuple(c for c in (_compile_term(t) for t in (flt.exclude_tags or [])) if c is not None)
+        self.hide_low_confidence = bool(flt.hide_low_confidence)
+        self.min_confidence = float(flt.min_confidence or 0.65)
 
     def matches_text_only(self, haystack: str) -> bool:
         if self.query_term and not _compiled_matches(self.query_term, haystack):
@@ -725,6 +731,21 @@ class CompiledFilter:
         if self.work_modes is not None:
             if job.get("work_mode", "Remoto") not in self.work_modes:
                 return False
+
+        if self.hide_low_confidence:
+            meta = job.get("classification_meta") or {}
+            is_manual_or_verified = bool(meta.get("verified") or meta.get("layer") == "user_feedback")
+            if not is_manual_or_verified:
+                wm_conf = float(job.get("work_mode_confidence", 0.5))
+                mod_conf = float(job.get("modality_confidence", 0.5))
+                if meta.get("contradictions"):
+                    return False
+                if self.work_modes and wm_conf < self.min_confidence:
+                    return False
+                if self.modalities and mod_conf < self.min_confidence:
+                    return False
+                if not self.work_modes and not self.modalities and min(wm_conf, mod_conf) < self.min_confidence:
+                    return False
 
         if self.regions or self.countries:
             job_country = job.get("country", "Global")

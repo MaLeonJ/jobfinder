@@ -213,8 +213,13 @@
                 <input type="checkbox" id="chk-only-selected-sources" />
                 <span>Solo fuentes marcadas</span>
               </label>
+              <label class="checkbox-row" style="font-weight:400;" title="Oculta vacantes con contradicciones o baja confianza en modalidad/horario">
+                <input type="checkbox" id="chk-hide-low-conf" />
+                <span>Ocultar dudosas</span>
+              </label>
             </div>
             <div class="toolbar-right">
+              <button class="btn btn-sm" id="btn-reanalyze" title="Volver a analizar modalidad y horario en todas las vacantes guardadas">Reanalizar BD</button>
               <span class="result-count" id="result-count">0 vacantes</span>
             </div>
           </div>

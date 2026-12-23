@@ -273,8 +273,8 @@ class ArbeitnowScraper(BaseScraper):
                 if not url or not title:
                     continue
                 loc = item.get("location") or "Europe"
-                if item.get("remote"):
-                    loc = f"{loc} (Remote)"
+                rem_flag = item.get("remote")
+                raw_is_remote = bool(rem_flag) if isinstance(rem_flag, bool) else None
                 out.append(
                     JobIn(
                         title=title,
@@ -287,6 +287,7 @@ class ArbeitnowScraper(BaseScraper):
                         job_type_raw=" ".join(item.get("job_types") or []),
                         description=item.get("description") or "",
                         tags=item.get("tags") or [],
+                        raw_is_remote=raw_is_remote,
                     )
                 )
         return out

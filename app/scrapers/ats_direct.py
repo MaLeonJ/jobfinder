@@ -34,7 +34,7 @@ class GreenhouseATSScraper(BaseScraper):
             return False, []
         jobs: list[JobIn] = []
         for item in r.json().get("jobs", [])[:35]:
-            loc = (item.get("location") or {}).get("name") or "Remote"
+            loc = (item.get("location") or {}).get("name") or "Global"
             url = item.get("absolute_url") or ""
             title = item.get("title") or ""
             if not url or not title:
@@ -101,9 +101,13 @@ class LeverATSScraper(BaseScraper):
         jobs: list[JobIn] = []
         for item in items[:30]:
             cats = item.get("categories") or {}
-            loc = cats.get("location") or "Remote"
+            loc = cats.get("location") or "Global"
             commitment = cats.get("commitment") or ""
             team = cats.get("team") or ""
+            wp = str(item.get("workplaceType") or "").strip().lower()
+            raw_is_remote = True if wp == "remote" else (False if wp == "onsite" else None)
+            if wp == "hybrid" and "hybrid" not in loc.lower():
+                loc = f"{loc} (Hybrid)"
             url = item.get("hostedUrl") or ""
             title = item.get("text") or ""
             if not url or not title:
@@ -118,8 +122,9 @@ class LeverATSScraper(BaseScraper):
                     url=url,
                     posted_at=str(item.get("createdAt") or ""),
                     job_type_raw=commitment,
-                    description=f"{item.get('descriptionPlain', '')[:900]} {team}",
+                    description=f"{item.get('descriptionPlain', '')[:2200]} {team}",
                     tags=["Lever", "Direct", team] if team else ["Lever", "Direct"],
+                    raw_is_remote=raw_is_remote,
                 )
             )
         return True, jobs
@@ -171,11 +176,16 @@ class AshbyATSScraper(BaseScraper):
             title = item.get("title") or ""
             if not url or not title:
                 continue
-            loc = item.get("location") or ("Remote" if item.get("isRemote") else "Global")
-            if item.get("isRemote") and "remote" not in loc.lower():
-                loc = f"{loc} (Remote)"
+            is_rem_flag = item.get("isRemote")
+            wp = str(item.get("workplaceType") or "").strip().lower()
+            raw_is_remote = True if (is_rem_flag is True or wp == "remote") else (False if (is_rem_flag is False or wp == "onsite") else None)
+            loc = item.get("location") or ("Remote" if raw_is_remote else "Global")
+            if wp == "hybrid" and "hybrid" not in loc.lower():
+                loc = f"{loc} (Hybrid)"
             dept = item.get("department") or ""
             emp = item.get("employmentType") or ""
+            desc_plain = str(item.get("descriptionPlain") or "")[:2000]
+            desc = desc_plain if desc_plain else f"{title} — {company} — {dept} — {loc}"
             jobs.append(
                 JobIn(
                     title=title,
@@ -186,8 +196,9 @@ class AshbyATSScraper(BaseScraper):
                     url=url,
                     posted_at=item.get("publishedAt"),
                     job_type_raw=emp,
-                    description=f"{title} — {company} — {dept} — {loc}",
+                    description=desc,
                     tags=["Ashby", "Direct", dept] if dept else ["Ashby", "Direct"],
+                    raw_is_remote=raw_is_remote,
                 )
             )
         return True, jobs

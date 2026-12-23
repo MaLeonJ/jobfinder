@@ -158,21 +158,30 @@ class _JobSpyBase(BaseScraper):
                     try:
                         # Solo fuerzo is_remote=True cuando el usuario marcó exclusivamente Remoto
                         remote_only = ctx.work_modes == ["Remoto"]
+                        effective_term = term
+                        # LinkedIn en python-jobspy ignora is_remote y job_type; los incorporo en search_term si aplica
+                        if self.site_key == "linkedin":
+                            if remote_only and "remot" not in effective_term.lower():
+                                effective_term = f"{effective_term} remote"
+                            if jtype == "parttime" and "part" not in effective_term.lower() and "media" not in effective_term.lower():
+                                effective_term = f"{effective_term} part time"
+
                         kwargs: dict = dict(
                             site_name=[self.site_key],
-                            search_term=term,
+                            search_term=effective_term,
                             location=loc,
                             results_wanted=15,
                             hours_old=hours,
-                            is_remote=remote_only,
                             verbose=0,
                         )
+                        if self.site_key != "linkedin":
+                            kwargs["is_remote"] = remote_only
                         if self.site_key in ("indeed", "glassdoor"):
                             kwargs["country_indeed"] = country_indeed
                         if self.site_key == "google":
                             rem_word = " remote" if remote_only else ""
                             kwargs["google_search_term"] = f"{term}{rem_word} {loc}"
-                        if jtype and self.site_key != "google":
+                        if jtype and self.site_key not in ("google", "linkedin"):
                             kwargs["job_type"] = jtype
 
                         df = scrape_jobs(**kwargs)
@@ -197,9 +206,18 @@ class _JobSpyBase(BaseScraper):
                                 desc_val = str(row.get("description") or "")
                                 if desc_val == "nan":
                                     desc_val = ""
-                                jtype_val = str(row.get("job_type") or jtype or "")
-                                if jtype_val == "nan":
-                                    jtype_val = ""
+                                # Nunca inventar job_type desde el filtro de búsqueda: solo usar el real devuelto por el portal
+                                raw_jt = row.get("job_type")
+                                jtype_val = "" if raw_jt is None or str(raw_jt).lower() in ("nan", "none") else str(raw_jt).strip()
+
+                                # Leer flag estructurado is_remote devuelto por JobSpy sin perder True/False
+                                raw_rem_val = row.get("is_remote")
+                                raw_is_remote: Optional[bool] = None
+                                if isinstance(raw_rem_val, bool):
+                                    raw_is_remote = raw_rem_val
+                                elif raw_rem_val is not None and str(raw_rem_val).lower() in ("true", "false"):
+                                    raw_is_remote = str(raw_rem_val).lower() == "true"
+
                                 out.append(
                                     JobIn(
                                         title=title,
@@ -213,6 +231,7 @@ class _JobSpyBase(BaseScraper):
                                         job_type_raw=jtype_val,
                                         description=desc_val,
                                         tags=[self.name, loc],
+                                        raw_is_remote=raw_is_remote,
                                     )
                                 )
                     except Exception as e:

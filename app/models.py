@@ -60,6 +60,8 @@ class JobIn(BaseModel):
     job_type_raw: str = ""
     description: str = ""
     tags: list[str] = Field(default_factory=list)
+    raw_is_remote: Optional[bool] = None
+    jsonld_meta: Optional[dict] = None
 
 
 class JobOut(BaseModel):
@@ -74,6 +76,11 @@ class JobOut(BaseModel):
     language: str
     modalities: list[str]
     work_mode: str = "Remoto"
+    work_mode_confidence: float = 0.5
+    modality_confidence: float = 0.5
+    classification_meta: dict = Field(default_factory=dict)
+    content_hash: str = ""
+    geo_spam_count: int = 1
     source_id: str
     source_name: str
     url: str
@@ -106,6 +113,8 @@ class FilterRequest(BaseModel):
     sources: list[str] = Field(default_factory=list)
     statuses: list[str] = Field(default_factory=list)
     query_text: str = ""
+    hide_low_confidence: bool = False
+    min_confidence: float = 0.65
     limit: int = 500
 
 
@@ -132,6 +141,14 @@ class TrackerUpdateRequest(BaseModel):
     cv_used: Optional[str] = None
     notes: Optional[str] = None
     followup_date: Optional[str] = None
+
+
+class FeedbackRequest(BaseModel):
+    """Corrección rápida desde la interfaz cuando una oferta viene mal etiquetada."""
+
+    field: Literal["work_mode", "modality", "spam"]
+    correct_value: str
+    reason: str = ""
 
 
 class PresetCreateRequest(BaseModel):

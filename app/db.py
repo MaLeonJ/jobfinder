@@ -8,7 +8,9 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Optional
 
+from app.classifier import classify_job, compute_content_hash, normalize_company
 from app.filters import (
+    CDATA_RE,
     CompiledFilter,
     WINDOW_HOURS,
     build_search_blob,
@@ -19,7 +21,7 @@ from app.filters import (
     parse_any_date_with_flag,
     to_utc_iso,
 )
-from app.models import FilterRequest, VALID_STATUSES
+from app.models import FilterRequest, VALID_MODALITIES, VALID_STATUSES, VALID_WORK_MODES
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "jobfinder.db"
 
@@ -105,10 +107,31 @@ class Database:
                     errors_json TEXT DEFAULT '{}',
                     status TEXT NOT NULL DEFAULT 'running'
                 );
+
+                CREATE TABLE IF NOT EXISTS company_stats (
+                    company_norm TEXT PRIMARY KEY,
+                    total_jobs INTEGER NOT NULL DEFAULT 0,
+                    remote_count INTEGER NOT NULL DEFAULT 0,
+                    hybrid_count INTEGER NOT NULL DEFAULT 0,
+                    onsite_count INTEGER NOT NULL DEFAULT 0,
+                    part_time_count INTEGER NOT NULL DEFAULT 0,
+                    full_time_count INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL,
+                    field TEXT NOT NULL,
+                    old_value TEXT DEFAULT '',
+                    correct_value TEXT NOT NULL,
+                    reason TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
 
-            # Migración automática para bases creadas antes de agregar la columna search_blob
+            # Migración automática de columnas nuevas sin tocar las notas ni el estado del tracker
             cols = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "search_blob" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN search_blob TEXT DEFAULT ''")
@@ -117,6 +140,16 @@ class Database:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_work_mode ON jobs(work_mode)")
             if "date_estimated" not in cols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN date_estimated INTEGER NOT NULL DEFAULT 0")
+            if "work_mode_confidence" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN work_mode_confidence REAL NOT NULL DEFAULT 0.5")
+            if "modality_confidence" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN modality_confidence REAL NOT NULL DEFAULT 0.5")
+            if "classification_meta" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN classification_meta TEXT NOT NULL DEFAULT '{}'")
+            if "content_hash" not in cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_wm_conf ON jobs(work_mode, work_mode_confidence)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_content_hash ON jobs(content_hash)")
 
             # Relleno work_mode analizando título, ubicación y descripción de vacantes ya guardadas
             missing_wm = conn.execute(
@@ -171,7 +204,16 @@ class Database:
                 conn.executemany("UPDATE jobs SET posted_at = ? WHERE id = ?", fixed_rows)
 
     @staticmethod
-    def _row_to_job(row: sqlite3.Row, include_blob: bool = False) -> dict[str, Any]:
+    def _row_to_job(row: sqlite3.Row, include_blob: bool = False, geo_spam_count: int = 1) -> dict[str, Any]:
+        keys = set(row.keys())
+        meta_raw = row["classification_meta"] if "classification_meta" in keys else "{}"
+        try:
+            cls_meta = json.loads(meta_raw or "{}")
+            if not isinstance(cls_meta, dict):
+                cls_meta = {}
+        except Exception:
+            cls_meta = {}
+
         out = {
             "id": row["id"],
             "title": row["title"],
@@ -182,12 +224,17 @@ class Database:
             "language": row["language"],
             "modalities": json.loads(row["modalities_json"] or "[]"),
             "work_mode": row["work_mode"] or "Remoto",
+            "work_mode_confidence": float(row["work_mode_confidence"]) if "work_mode_confidence" in keys and row["work_mode_confidence"] is not None else 0.5,
+            "modality_confidence": float(row["modality_confidence"]) if "modality_confidence" in keys and row["modality_confidence"] is not None else 0.5,
+            "classification_meta": cls_meta,
+            "content_hash": (row["content_hash"] or "") if "content_hash" in keys else "",
+            "geo_spam_count": geo_spam_count,
             "source_id": row["source_id"],
             "source_name": row["source_name"],
             "url": row["url"],
             "salary": row["salary"] or "",
             "posted_at": row["posted_at"],
-            "date_estimated": bool(row["date_estimated"]) if "date_estimated" in row.keys() else False,
+            "date_estimated": bool(row["date_estimated"]) if "date_estimated" in keys else False,
             "description": row["description"] or "",
             "tags": json.loads(row["tags_json"] or "[]"),
             "status": row["status"],
@@ -200,6 +247,53 @@ class Database:
         if include_blob:
             out["search_blob"] = row["search_blob"] or ""
         return out
+
+    def get_company_prior(self, company: str) -> Optional[dict[str, Any]]:
+        norm = normalize_company(company)
+        if not norm or norm == "desconocida":
+            return None
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM company_stats WHERE company_norm = ?", (norm,)).fetchone()
+        return dict(row) if row else None
+
+    def get_company_priors_map(self) -> dict[str, dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM company_stats WHERE total_jobs >= 3").fetchall()
+        return {r["company_norm"]: dict(r) for r in rows}
+
+    def _rebuild_company_stats_conn(self, conn: sqlite3.Connection) -> None:
+        now_iso = to_utc_iso(dt.datetime.now(dt.timezone.utc))
+        rows = conn.execute("SELECT company, work_mode, modalities_json FROM jobs").fetchall()
+        agg: dict[str, list[int]] = {}
+        for r in rows:
+            cn = normalize_company(r["company"])
+            if not cn or cn == "desconocida":
+                continue
+            slot = agg.setdefault(cn, [0, 0, 0, 0, 0, 0])
+            slot[0] += 1
+            wm = r["work_mode"] or ""
+            if wm == "Remoto":
+                slot[1] += 1
+            elif wm == "Híbrido":
+                slot[2] += 1
+            else:
+                slot[3] += 1
+            mods = json.loads(r["modalities_json"] or "[]")
+            if "Part-Time" in mods:
+                slot[4] += 1
+            if "Full-Time" in mods:
+                slot[5] += 1
+        conn.execute("DELETE FROM company_stats")
+        if agg:
+            conn.executemany(
+                """
+                INSERT INTO company_stats (
+                    company_norm, total_jobs, remote_count, hybrid_count,
+                    onsite_count, part_time_count, full_time_count, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [(cn, *vals, now_iso) for cn, vals in agg.items()],
+            )
 
     def upsert_jobs(self, enriched_jobs: list[dict[str, Any]]) -> tuple[int, int]:
         """Inserta vacantes nuevas en lote o refresca descripción/salario sin pisar el tracker."""
@@ -215,7 +309,6 @@ class Database:
 
         with self._connect() as conn:
             existing_map: dict[str, tuple[str, str]] = {}
-            # Consulto los IDs existentes por bloques (límite de parámetros en SQLite)
             for i in range(0, len(ids), 400):
                 chunk = ids[i : i + 400]
                 placeholders = ",".join("?" for _ in chunk)
@@ -233,6 +326,8 @@ class Database:
                 blob = j.get("search_blob") or build_search_blob(
                     j["title"], j["company"], j["location"], j["description"], j.get("tags") or []
                 )
+                chash = j.get("content_hash") or compute_content_hash(j["company"], j["title"])
+                cls_meta_json = json.dumps(j.get("classification_meta") or {}, ensure_ascii=False)
                 prev = existing_map.get(j["id"])
                 if prev is None:
                     to_insert.append(
@@ -246,6 +341,10 @@ class Database:
                             j["language"],
                             json.dumps(j["modalities"], ensure_ascii=False),
                             j.get("work_mode") or "Remoto",
+                            float(j.get("work_mode_confidence", 0.5)),
+                            float(j.get("modality_confidence", 0.5)),
+                            cls_meta_json,
+                            chash,
                             j["source_id"],
                             j["source_name"],
                             j["url"],
@@ -263,23 +362,25 @@ class Database:
                     prev_desc, prev_sal = prev
                     best_desc = j["description"] if len(j["description"]) > len(prev_desc) else prev_desc
                     best_sal = j["salary"] or prev_sal
-                    to_update.append((best_sal, best_desc, blob, j["updated_at"], j["id"]))
+                    to_update.append((best_sal, best_desc, blob, chash, j["updated_at"], j["id"]))
 
             if to_insert:
                 conn.executemany(
                     """
                     INSERT INTO jobs (
                         id, title, company, location, region, country, language,
-                        modalities_json, work_mode, source_id, source_name, url, salary,
+                        modalities_json, work_mode, work_mode_confidence, modality_confidence,
+                        classification_meta, content_hash, source_id, source_name, url, salary,
                         posted_at, date_estimated, description, tags_json, search_blob,
                         status, cv_used, notes, followup_date, first_seen_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Nueva', '', '', '', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Nueva', '', '', '', ?, ?)
                     """,
                     to_insert,
                 )
+                self._rebuild_company_stats_conn(conn)
             if to_update:
                 conn.executemany(
-                    "UPDATE jobs SET salary = ?, description = ?, search_blob = ?, updated_at = ? WHERE id = ?",
+                    "UPDATE jobs SET salary = ?, description = ?, search_blob = ?, content_hash = ?, updated_at = ? WHERE id = ?",
                     to_update,
                 )
 
@@ -349,6 +450,12 @@ class Database:
         with self._connect() as conn:
             total_in_db = conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
             rows = conn.execute(sql, params).fetchall()
+            geo_counts = {
+                r["content_hash"]: int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT content_hash, COUNT(*) AS cnt FROM jobs WHERE content_hash != '' GROUP BY content_hash HAVING cnt >= 3"
+                ).fetchall()
+            }
 
         matched: list[dict[str, Any]] = []
         has_text_checks = bool(cf.query_term or cf.include_terms or cf.exclude_terms)
@@ -357,7 +464,8 @@ class Database:
                 blob = r["search_blob"] or ""
                 if not cf.matches_text_only(blob):
                     continue
-            j = self._row_to_job(r, include_blob=True)
+            chash = r["content_hash"] if "content_hash" in r.keys() else ""
+            j = self._row_to_job(r, include_blob=True, geo_spam_count=geo_counts.get(chash or "", 1))
             if cf.matches(j):
                 j.pop("search_blob", None)
                 matched.append(j)
@@ -367,25 +475,74 @@ class Database:
             matched.sort(key=lambda j: (cf.score_relevance(j), j.get("posted_at", "")), reverse=True)
         return (int(total_in_db), matched)
 
-    def reanalyze_all_jobs(self) -> int:
-        """Reanaliza tecnologías, país/región, fechas en español y date_estimated de todas las vacantes guardadas."""
+    def reanalyze_all_jobs(self, force_verified: bool = False) -> dict[str, Any]:
+        """Reanaliza todas las vacantes guardadas, limpia textos heredados y actualiza estadísticas por empresa."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, title, company, location, description, tags_json, source_id, posted_at, first_seen_at FROM jobs"
+                """
+                SELECT id, title, company, location, description, salary, tags_json, source_id,
+                       work_mode, modalities_json, classification_meta, posted_at, first_seen_at
+                FROM jobs
+                """
             ).fetchall()
+
+            changed_work_mode = 0
+            changed_modality = 0
+            cleaned_legacy = 0
             updates = []
+
             for r in rows:
-                desc = r["description"] or ""
+                try:
+                    prev_meta = json.loads(r["classification_meta"] or "{}")
+                except Exception:
+                    prev_meta = {}
+                # Respeto correcciones manuales y ofertas ya verificadas desde su página
+                if not force_verified and prev_meta.get("layer") in ("user_feedback", "verified_jsonld"):
+                    continue
+
+                title = CDATA_RE.sub(r"\1", r["title"] or "").strip()
+                desc = CDATA_RE.sub(r"\1", r["description"] or "").strip()
+                loc = r["location"] or ""
+                src = r["source_id"] or ""
+
+                # Limpio ubicaciones que antes venían fijas como remoto y tarjetas pegadas de InfoEmpleo
+                if src == "chiletrabajos" and loc == "Chile (Remoto)":
+                    loc = "Chile"
+                    cleaned_legacy += 1
+                elif src == "berlin_startup" and loc == "Europa (Alemania / Remoto)":
+                    loc = "Berlin, Alemania"
+                    cleaned_legacy += 1
+                elif src == "infoempleo" and desc:
+                    import re
+                    m_next = re.search(
+                        r"\bHace\s+\d+\s+(?:minutos?|horas?|d[ií]as?|semanas?)(?:\s*\(Actualizada\))?\s+(?:Destacada\s+|Nueva\s+)?[A-ZÁÉÍÓÚÑ]",
+                        desc,
+                    )
+                    if m_next:
+                        # Corto justo donde termina el texto de esta oferta (después de "Hace X horas")
+                        m_cut = re.search(
+                            r"\bHace\s+\d+\s+(?:minutos?|horas?|d[ií]as?|semanas?)(?:\s*\(Actualizada\))?",
+                            desc,
+                        )
+                        desc = desc[: m_cut.end()].strip() if m_cut else desc[: m_next.start()].strip()
+                        cleaned_legacy += 1
+
                 raw_tags = json.loads(r["tags_json"] or "[]")
-                new_tags = extract_auto_tags(r["title"], desc, raw_tags)
-                region, country = detect_region_and_country(r["location"], desc, r["source_id"])
-                work_mode = detect_work_mode(r["title"], r["location"], desc, r["source_id"])
-                blob = build_search_blob(r["title"], r["company"], r["location"], desc, new_tags)
+                new_tags = extract_auto_tags(title, desc, raw_tags)
+                region, country = detect_region_and_country(loc, desc, src)
+                cls = classify_job(
+                    title=title,
+                    location=loc,
+                    description=desc,
+                    source_id=src,
+                    salary=r["salary"] or "",
+                )
+                chash = compute_content_hash(r["company"], title)
+                blob = build_search_blob(title, r["company"], loc, desc, new_tags)
 
                 posted_iso = r["posted_at"]
                 first_seen = r["first_seen_at"] or ""
                 date_est = 0
-                # Si la fecha coincidía al minuto con first_seen_at, intento rescatar fecha real de la descripción
                 if posted_iso[:16] == first_seen[:16]:
                     alt_dt, alt_est = parse_any_date_with_flag(desc)
                     if not alt_est:
@@ -394,24 +551,208 @@ class Database:
                     else:
                         date_est = 1
 
+                if cls.work_mode != (r["work_mode"] or ""):
+                    changed_work_mode += 1
+                prev_mods = json.loads(r["modalities_json"] or "[]")
+                if cls.modalities != prev_mods:
+                    changed_modality += 1
+
                 updates.append(
                     (
+                        title,
+                        loc,
                         region,
                         country,
-                        work_mode,
+                        cls.work_mode,
+                        cls.work_mode_confidence,
+                        json.dumps(cls.modalities, ensure_ascii=False),
+                        cls.modality_confidence,
+                        json.dumps(cls.to_meta(), ensure_ascii=False),
+                        chash,
                         posted_iso,
                         date_est,
+                        desc,
                         json.dumps(new_tags, ensure_ascii=False),
                         blob,
                         r["id"],
                     )
                 )
+
             if updates:
                 conn.executemany(
-                    "UPDATE jobs SET region = ?, country = ?, work_mode = ?, posted_at = ?, date_estimated = ?, tags_json = ?, search_blob = ? WHERE id = ?",
+                    """
+                    UPDATE jobs
+                    SET title = ?, location = ?, region = ?, country = ?,
+                        work_mode = ?, work_mode_confidence = ?,
+                        modalities_json = ?, modality_confidence = ?,
+                        classification_meta = ?, content_hash = ?,
+                        posted_at = ?, date_estimated = ?,
+                        description = ?, tags_json = ?, search_blob = ?
+                    WHERE id = ?
+                    """,
                     updates,
                 )
-        return len(updates)
+            self._rebuild_company_stats_conn(conn)
+
+        return {
+            "total_processed": len(updates),
+            "changed_work_mode": changed_work_mode,
+            "changed_modality": changed_modality,
+            "cleaned_legacy_locations": cleaned_legacy,
+        }
+
+    def apply_verified_job(self, job_id: str, verified_data: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Actualiza la oferta tras revisar directamente su página web."""
+        now_iso = to_utc_iso(dt.datetime.now(dt.timezone.utc))
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+
+            new_desc = verified_data.get("description") or row["description"] or ""
+            new_loc = verified_data.get("location") or row["location"]
+            new_sal = verified_data.get("salary") or row["salary"] or ""
+            new_wm = verified_data.get("work_mode") or row["work_mode"]
+            new_wm_conf = float(verified_data.get("work_mode_confidence", row["work_mode_confidence"] or 0.5))
+            new_mods = verified_data.get("modalities") or json.loads(row["modalities_json"] or "[]")
+            new_mod_conf = float(verified_data.get("modality_confidence", row["modality_confidence"] or 0.5))
+            new_meta = verified_data.get("classification_meta") or {}
+
+            region, country = detect_region_and_country(new_loc, new_desc, row["source_id"])
+            raw_tags = json.loads(row["tags_json"] or "[]")
+            new_tags = extract_auto_tags(row["title"], new_desc, raw_tags)
+            blob = build_search_blob(row["title"], row["company"], new_loc, new_desc, new_tags)
+
+            posted_iso = row["posted_at"]
+            date_est = int(row["date_estimated"] or 0)
+            if verified_data.get("posted_at_raw"):
+                pdt, pest = parse_any_date_with_flag(verified_data["posted_at_raw"])
+                if not pest:
+                    posted_iso = to_utc_iso(pdt)
+                    date_est = 0
+
+            conn.execute(
+                """
+                UPDATE jobs
+                SET location = ?, region = ?, country = ?, salary = ?, description = ?,
+                    work_mode = ?, work_mode_confidence = ?,
+                    modalities_json = ?, modality_confidence = ?,
+                    classification_meta = ?, posted_at = ?, date_estimated = ?,
+                    tags_json = ?, search_blob = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_loc,
+                    region,
+                    country,
+                    new_sal,
+                    new_desc,
+                    new_wm,
+                    new_wm_conf,
+                    json.dumps(new_mods, ensure_ascii=False),
+                    new_mod_conf,
+                    json.dumps(new_meta, ensure_ascii=False),
+                    posted_iso,
+                    date_est,
+                    json.dumps(new_tags, ensure_ascii=False),
+                    blob,
+                    now_iso,
+                    job_id,
+                ),
+            )
+            self._rebuild_company_stats_conn(conn)
+            updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_job(updated) if updated else None
+
+    def save_user_feedback(
+        self,
+        job_id: str,
+        field: str,
+        correct_value: str,
+        reason: str = "",
+    ) -> Optional[dict[str, Any]]:
+        """Guarda una corrección manual, actualiza la oferta al instante y recalcula las estadísticas por empresa."""
+        now_iso = to_utc_iso(dt.datetime.now(dt.timezone.utc))
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return None
+
+            try:
+                meta = json.loads(row["classification_meta"] or "{}")
+            except Exception:
+                meta = {}
+            meta["layer"] = "user_feedback"
+            meta["verified"] = True
+            meta["contradictions"] = []
+            reasons = list(meta.get("reasons") or [])
+
+            old_value = ""
+            if field == "work_mode":
+                if correct_value not in VALID_WORK_MODES:
+                    raise ValueError(f"Modalidad inválida: {correct_value}")
+                old_value = row["work_mode"] or ""
+                reasons.insert(0, f"Corregido por usuario: {correct_value}")
+                meta["reasons"] = reasons[:8]
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET work_mode = ?, work_mode_confidence = 1.0,
+                        classification_meta = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (correct_value, json.dumps(meta, ensure_ascii=False), now_iso, job_id),
+                )
+            elif field == "modality":
+                if correct_value not in VALID_MODALITIES:
+                    raise ValueError(f"Horario inválido: {correct_value}")
+                prev_mods = json.loads(row["modalities_json"] or "[]")
+                old_value = ", ".join(prev_mods)
+                # Reemplazo PT/FT conflictivo por la elección del usuario conservando secundarias válidas
+                new_mods = [correct_value] + [
+                    m for m in prev_mods if m not in ("Part-Time", "Full-Time", correct_value)
+                ]
+                reasons.insert(0, f"Horario corregido por usuario: {correct_value}")
+                meta["reasons"] = reasons[:8]
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET modalities_json = ?, modality_confidence = 1.0,
+                        classification_meta = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(new_mods, ensure_ascii=False), json.dumps(meta, ensure_ascii=False), now_iso, job_id),
+                )
+            elif field == "spam":
+                old_value = row["status"] or ""
+                reasons.insert(0, f"Reportado como spam/agencia: {reason or correct_value}")
+                meta["reasons"] = reasons[:8]
+                meta["spam_flagged"] = True
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'Descartada', classification_meta = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (json.dumps(meta, ensure_ascii=False), now_iso, job_id),
+                )
+            else:
+                raise ValueError(f"Campo de feedback inválido: {field}")
+
+            conn.execute(
+                """
+                INSERT INTO user_feedback (job_id, field, old_value, correct_value, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (job_id, field, old_value, correct_value, reason[:160], now_iso),
+            )
+            self._rebuild_company_stats_conn(conn)
+            updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_job(updated) if updated else None
+
+    def get_feedback_count(self) -> int:
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM user_feedback").fetchone()[0])
 
     def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
         with self._connect() as conn:

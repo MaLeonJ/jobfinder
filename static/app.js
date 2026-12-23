@@ -33,6 +33,7 @@ const state = {
     query_text: "",
     hide_discarded: true,
     only_selected_sources: false,
+    hide_low_confidence: false,
   },
 };
 
@@ -279,6 +280,7 @@ function buildFilterPayload(overrideStatuses = null) {
     sources,
     statuses,
     query_text: f.query_text,
+    hide_low_confidence: Boolean(f.hide_low_confidence),
     limit: 5000,
   };
 }
@@ -371,6 +373,7 @@ function syncFilterUI() {
   $("chk-exclusive-tags").checked = Boolean(f.exclusive_tags);
   $("chk-hide-discarded").checked = Boolean(f.hide_discarded);
   $("chk-only-selected-sources").checked = Boolean(f.only_selected_sources);
+  if ($("chk-hide-low-conf")) $("chk-hide-low-conf").checked = Boolean(f.hide_low_confidence);
   $("input-quick-search").value = f.query_text || "";
   renderTagChips();
 }
@@ -403,9 +406,60 @@ async function queryJobs() {
   }
 }
 
+function buildConfidenceBadgesHTML(j) {
+  const meta = j.classification_meta || {};
+  const contradictions = Array.isArray(meta.contradictions) ? meta.contradictions : [];
+  const wmConf = typeof j.work_mode_confidence === "number" ? j.work_mode_confidence : 0.5;
+  const modConf = typeof j.modality_confidence === "number" ? j.modality_confidence : 0.5;
+  const minConf = Math.min(wmConf, modConf);
+  const parts = [];
+
+  if (meta.verified) {
+    const srcLbl = meta.layer === "user_feedback" ? "Corregido manualmente" : "Verificado directamente en la oferta";
+    parts.push(`<span class="badge badge-verified" title="${escapeHtml(srcLbl)}">Verificado</span>`);
+  } else if (contradictions.length > 0) {
+    parts.push(
+      `<span class="badge badge-danger" title="${escapeHtml(contradictions.join(" · "))}">Revisar</span>`
+    );
+  } else if (minConf < 0.65) {
+    parts.push(
+      `<span class="badge badge-warn" title="Poca información en el anuncio (${Math.round(minConf * 100)}%). Abre la oferta o pulsa Verificar.">Sin confirmar</span>`
+    );
+  }
+
+  if ((j.geo_spam_count || 1) >= 3) {
+    parts.push(
+      `<span class="badge badge-spam" title="Esta misma empresa publicó este mismo cargo ${j.geo_spam_count} veces">Repetida ×${j.geo_spam_count}</span>`
+    );
+  }
+  return parts.join("");
+}
+
 function buildExpandRowHTML(j) {
   const dateStr = formatJobDate(j.posted_at);
   const dateDisplay = j.date_estimated ? `Sin fecha en el portal (vista ${dateStr})` : dateStr;
+  const meta = j.classification_meta || {};
+  const wmPct = Math.round((typeof j.work_mode_confidence === "number" ? j.work_mode_confidence : 0.5) * 100);
+  const modPct = Math.round((typeof j.modality_confidence === "number" ? j.modality_confidence : 0.5) * 100);
+  const reasons = Array.isArray(meta.reasons) ? meta.reasons : [];
+  const contradictions = Array.isArray(meta.contradictions) ? meta.contradictions : [];
+
+  const diagHtml =
+    contradictions.length || reasons.length
+      ? `<div class="cls-diagnostic-box ${contradictions.length ? "has-alert" : ""}">
+          ${
+            contradictions.length
+              ? `<div class="cls-alert-line"><strong>Alerta detectada:</strong> ${escapeHtml(contradictions.join(" · "))}</div>`
+              : ""
+          }
+          ${
+            reasons.length
+              ? `<div class="cls-reasons-line"><strong>Evidencia (${wmPct}% modalidad · ${modPct}% horario):</strong> ${escapeHtml(reasons.slice(0, 4).join(" · "))}</div>`
+              : ""
+          }
+        </div>`
+      : "";
+
   const techTagsHtml = (j.tags || []).length
     ? `<div class="tech-tags-row">
         <span style="font-size:11.5px; color:var(--text-secondary); font-weight:600;">Detectado:</span>
@@ -427,15 +481,25 @@ function buildExpandRowHTML(j) {
         <div class="expand-panel">
           <div class="expand-meta-grid">
             <span><strong>Publicada:</strong> ${escapeHtml(dateDisplay)}</span>
-            <span><strong>Modalidad:</strong> ${escapeHtml(j.work_mode || "Remoto")}</span>
+            <span><strong>Modalidad:</strong> ${escapeHtml(j.work_mode || "Remoto")} (${wmPct}%)</span>
             <span><strong>Región:</strong> ${escapeHtml(j.region)} (${escapeHtml(j.country)})</span>
             <span><strong>Idioma:</strong> ${escapeHtml(j.language)}</span>
             <span><strong>Fuente:</strong> ${escapeHtml(j.source_name)}</span>
             ${j.salary ? `<span><strong>Salario:</strong> ${escapeHtml(j.salary)}</span>` : ""}
           </div>
+          ${diagHtml}
           ${techTagsHtml}
-          <div class="expand-desc">${escapeHtml(j.description || "Esta plataforma no incluye la descripción en el listado rápido. Pulsa «Abrir oferta» para verla completa.")}</div>
+          <div class="expand-desc">${escapeHtml(j.description || "Esta plataforma no incluye la descripción en el listado rápido. Pulsa «Verificar oferta» o «Abrir oferta» para verla completa.")}</div>
           ${trackerInfoHtml}
+          <div class="feedback-strip">
+            <span class="feedback-label">¿Etiqueta incorrecta? Corrige en 1 clic:</span>
+            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="work_mode" data-fb-val="En sitio">Es Presencial</button>
+            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="work_mode" data-fb-val="Híbrido">Es Híbrido</button>
+            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="work_mode" data-fb-val="Remoto">Es Remoto</button>
+            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="modality" data-fb-val="Full-Time">Es Full-Time</button>
+            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="modality" data-fb-val="Part-Time">Es Part-Time</button>
+            <button class="feedback-btn feedback-btn-danger" data-fb-job="${escapeHtml(j.id)}" data-fb-field="spam" data-fb-val="spam">Spam/Agencia</button>
+          </div>
           <div class="expand-actions">
             <div class="expand-actions-left">
               <button class="btn btn-sm" data-action-save="${escapeHtml(j.id)}">Guardar</button>
@@ -444,6 +508,7 @@ function buildExpandRowHTML(j) {
               <button class="btn btn-danger-soft btn-sm" data-action-discard="${escapeHtml(j.id)}">Descartar</button>
             </div>
             <div class="expand-actions-right">
+              <button class="btn btn-sm" data-verify-job="${escapeHtml(j.id)}" title="Consulta la página real de la oferta para leer JSON-LD y descripción completa">Verificar oferta</button>
               <button class="btn btn-primary btn-sm" data-open-url="${escapeHtml(j.url)}">Abrir oferta</button>
             </div>
           </div>
@@ -486,6 +551,7 @@ function buildMainRowHTML(j, isTrackerView) {
       <td>
         <div class="meta-badges">
           <span class="badge">${escapeHtml(j.work_mode || "Remoto")}</span>
+          ${buildConfidenceBadgesHTML(j)}
           <span class="badge">${escapeHtml(j.region)}</span>
           <span class="badge badge-lang">${escapeHtml(j.language)}</span>
           ${modsHtml}
@@ -629,6 +695,51 @@ function attachTableDelegation(container, isTrackerView) {
         await api("/api/open-url", { method: "POST", body: JSON.stringify({ url: target.dataset.openUrl }) });
       } catch (_) {
         window.open(target.dataset.openUrl, "_blank");
+      }
+      return;
+    }
+    if (target.dataset.verifyJob) {
+      const jid = target.dataset.verifyJob;
+      target.disabled = true;
+      target.textContent = "Verificando...";
+      try {
+        const res = await api(`/api/jobs/${jid}/verify`, { method: "POST" });
+        if (res.verified) {
+          const srcTxt = res.verified_source === "jsonld" ? "datos oficiales" : "página completa";
+          showToast(`Verificada (${srcTxt}): ${res.job.work_mode} · ${(res.job.modalities || []).join(", ")}`);
+          await refreshCurrentViews();
+        } else {
+          showToast(res.error || "No se pudo verificar la página de esta oferta.");
+        }
+      } catch (err) {
+        showToast(`Error al verificar: ${err.message}`);
+      } finally {
+        target.disabled = false;
+        target.textContent = "Verificar oferta";
+      }
+      return;
+    }
+    if (target.dataset.fbJob) {
+      const jid = target.dataset.fbJob;
+      const field = target.dataset.fbField;
+      const val = target.dataset.fbVal;
+      target.disabled = true;
+      try {
+        const res = await api(`/api/jobs/${jid}/feedback`, {
+          method: "POST",
+          body: JSON.stringify({ field, correct_value: val, reason: `1-click UI (${val})` }),
+        });
+        if (field === "spam") {
+          state.expandedIds.delete(jid);
+          showToast(`Marcada como spam/agencia y descartada (feedback #${res.feedback_total}).`);
+        } else {
+          showToast(`Etiqueta corregida a "${val}" (feedback #${res.feedback_total}).`);
+        }
+        await refreshCurrentViews();
+      } catch (err) {
+        showToast(`Error guardando corrección: ${err.message}`);
+      } finally {
+        target.disabled = false;
       }
       return;
     }
@@ -1099,6 +1210,31 @@ async function init() {
     state.filters.only_selected_sources = e.target.checked;
     queryJobs();
   });
+  if ($("chk-hide-low-conf")) {
+    $("chk-hide-low-conf").addEventListener("change", (e) => {
+      state.filters.hide_low_confidence = e.target.checked;
+      queryJobs();
+    });
+  }
+  if ($("btn-reanalyze")) {
+    $("btn-reanalyze").addEventListener("click", async () => {
+      const btn = $("btn-reanalyze");
+      btn.disabled = true;
+      btn.textContent = "Reanalizando...";
+      try {
+        const res = await api("/api/reanalyze", { method: "POST" });
+        showToast(
+          `Reanalizadas ${res.total_processed} vacantes (${res.changed_work_mode} modalidades y ${res.changed_modality} horarios corregidos).`
+        );
+        await refreshCurrentViews();
+      } catch (err) {
+        showToast(`Error reanalizando BD: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Reanalizar BD";
+      }
+    });
+  }
 
   $("btn-select-all-sources").addEventListener("click", () => {
     state.sources.forEach((s) => {
@@ -1130,6 +1266,7 @@ async function init() {
       query_text: "",
       hide_discarded: true,
       only_selected_sources: false,
+      hide_low_confidence: false,
     };
     syncFilterUI();
     queryJobs();

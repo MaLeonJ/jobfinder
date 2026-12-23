@@ -110,11 +110,16 @@ class RWFAScraper(BaseScraper):
             pub_el = item.find("pubdate")
             desc_el = item.find("description")
             title = title_el.get_text(strip=True) if title_el else ""
+            if title.startswith("<![CDATA[") and title.endswith("]]>"):
+                title = title[9:-3].strip()
             link = link_el.get_text(strip=True) if link_el else ""
             if not link and link_el and link_el.next_sibling:
                 link = str(link_el.next_sibling).strip()
             if not title or not link:
                 continue
+            desc = desc_el.get_text(" ", strip=True) if desc_el else ""
+            if desc.startswith("<![CDATA[") and desc.endswith("]]>"):
+                desc = desc[9:-3].strip()
             out.append(
                 JobIn(
                     title=title,
@@ -124,7 +129,7 @@ class RWFAScraper(BaseScraper):
                     source_name=self.name,
                     url=link,
                     posted_at=pub_el.get_text(strip=True) if pub_el else None,
-                    description=desc_el.get_text(" ", strip=True) if desc_el else "",
+                    description=desc,
                     tags=["Anywhere", "Remote"],
                 )
             )
@@ -191,16 +196,18 @@ class BerlinStartupJobsScraper(BaseScraper):
             title = parts[0]
             company = parts[1] if len(parts) > 1 else "Startup EU"
             cats = [c.text.strip() for c in item.findall("category") if c.text]
+            desc = item.findtext("description") or ""
+            # No hardcodear "Remoto" en Berlin Startup Jobs: dejar que el clasificador lea título/categorías/descripción
             out.append(
                 JobIn(
                     title=title,
                     company=company,
-                    location="Europa (Alemania / Remoto)",
+                    location="Berlin, Alemania",
                     source_id=self.id,
                     source_name=self.name,
                     url=link,
                     posted_at=item.findtext("pubDate"),
-                    description=item.findtext("description") or "",
+                    description=f"{desc} {' '.join(cats)}".strip(),
                     tags=cats[:6],
                 )
             )
