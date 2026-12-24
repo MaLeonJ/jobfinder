@@ -135,13 +135,12 @@ class _JobSpyBase(BaseScraper):
     def fetch(self, ctx: SourceContext) -> list[JobIn]:
         from jobspy import scrape_jobs  # type: ignore
 
-        queries = ctx.search_queries(
-            default_en=["remote python OR support OR assistant", "part time remote"],
-            default_es=["remoto soporte OR asistente", "media jornada teletrabajo"],
-        )[:2]
+        queries_en = ctx.keywords[:2] if ctx.keywords else ["remote support OR developer", "part time remote"]
+        queries_es = ctx.keywords[:2] if ctx.keywords else ["remoto soporte OR desarrollador", "media jornada teletrabajo"]
         locations = _map_locations(ctx)
         jtype = _map_job_type(ctx)
         hours = ctx.hours_old or 168
+        es_countries = {"Spain", "Mexico", "Colombia", "Chile", "Argentina", "Peru", "Venezuela"}
 
         out: list[JobIn] = []
         any_ok = False
@@ -154,7 +153,14 @@ class _JobSpyBase(BaseScraper):
         js_logger.addHandler(handler)
         try:
             for loc, country_indeed in locations:
-                for term in queries:
+                # Uso términos acordes al idioma del país cuando el usuario no filtró un único idioma
+                if ctx.language == "ES":
+                    loc_queries = queries_es
+                elif ctx.language == "EN":
+                    loc_queries = queries_en
+                else:
+                    loc_queries = queries_es if country_indeed in es_countries else queries_en
+                for term in loc_queries[:2]:
                     try:
                         # Solo fuerzo is_remote=True cuando el usuario marcó exclusivamente Remoto
                         remote_only = ctx.work_modes == ["Remoto"]
@@ -170,7 +176,7 @@ class _JobSpyBase(BaseScraper):
                             site_name=[self.site_key],
                             search_term=effective_term,
                             location=loc,
-                            results_wanted=15,
+                            results_wanted=25,
                             hours_old=hours,
                             verbose=0,
                         )
@@ -313,8 +319,34 @@ class GoogleJobsScraper(_JobSpyBase):
     id = "google_jobs"
     name = "Google Jobs"
     site_key = "google"
-    description = "Meta-agregador de Google Jobs (vía JobSpy)."
+    description = "Meta-agregador de Google Jobs (vía JobSpy; sujeto a bloqueos JS/anti-bot de Google)."
     health_url = "https://www.google.com/search?q=remote+jobs"
+
+    def health_check(self, timeout: float = 7.0) -> HealthResult:
+        # Pruebo una consulta real mínima en JobSpy para evitar falsos positivos (google.com siempre da 200 HTML)
+        t0 = time.perf_counter()
+        try:
+            from jobspy import scrape_jobs  # type: ignore
+
+            df = scrape_jobs(
+                site_name=["google"],
+                google_search_term="remote developer jobs United States",
+                results_wanted=1,
+                verbose=0,
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            if df is not None and not df.empty:
+                return HealthResult(source_id=self.id, healthy=True, status_code=200, latency_ms=ms)
+            return HealthResult(
+                source_id=self.id,
+                healthy=False,
+                status_code=204,
+                latency_ms=ms,
+                error="Google Jobs no devolvió resultados (cambio/bloqueo anti-bot)",
+            )
+        except Exception as e:
+            ms = int((time.perf_counter() - t0) * 1000)
+            return HealthResult(source_id=self.id, healthy=False, latency_ms=ms, error=str(e)[:120])
 
 
 class GlassdoorJobSpyScraper(_JobSpyBase):
@@ -329,6 +361,33 @@ class ZipRecruiterJobSpyScraper(_JobSpyBase):
     id = "zip_recruiter"
     name = "ZipRecruiter"
     site_key = "zip_recruiter"
-    description = "Ofertas remotas de Norteamérica en ZipRecruiter (vía JobSpy)."
-    health_url = "https://www.ziprecruiter.com/"
+    description = "Ofertas remotas de Norteamérica en ZipRecruiter (vía JobSpy; requiere IP US/CA)."
+    health_url = "https://api.ziprecruiter.com/jobs-app/jobs"
     regions = ["Norteamérica", "Worldwide"]
+
+    def health_check(self, timeout: float = 7.0) -> HealthResult:
+        # Verifico el endpoint API real que usa JobSpy (la portada da 200 aunque la API bloquee con 307/403)
+        from curl_cffi import requests as c_requests
+
+        t0 = time.perf_counter()
+        try:
+            r = c_requests.get(
+                self.health_url,
+                params={"search": "remote", "location": "United States", "days": 7},
+                impersonate="chrome",
+                allow_redirects=False,
+                timeout=timeout,
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            if r.status_code == 200:
+                return HealthResult(source_id=self.id, healthy=True, status_code=200, latency_ms=ms)
+            return HealthResult(
+                source_id=self.id,
+                healthy=False,
+                status_code=r.status_code,
+                latency_ms=ms,
+                error=f"Bloqueado/Geo-restringido (HTTP {r.status_code})",
+            )
+        except Exception as e:
+            ms = int((time.perf_counter() - t0) * 1000)
+            return HealthResult(source_id=self.id, healthy=False, latency_ms=ms, error=str(e)[:120])

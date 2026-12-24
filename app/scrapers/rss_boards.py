@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import warnings
 import xml.etree.ElementTree as ET
 
@@ -58,22 +59,38 @@ class NoDeskScraper(BaseScraper):
     id = "nodesk"
     name = "NoDesk"
     category = "Feeds RSS"
-    description = "Empleos remotos curados en desarrollo, soporte, marketing y operaciones."
+    description = "Empleos remotos curados en desarrollo, soporte, marketing, diseño y operaciones."
     health_url = "https://nodesk.co/remote-jobs/index.xml"
     supports_query = False
     regions = ["Worldwide", "Norteamérica", "Europa"]
 
-    def fetch(self, ctx: SourceContext) -> list[JobIn]:
-        r = http_get(self.health_url, timeout=14)
-        r.raise_for_status()
-        root = ET.fromstring(r.content)
-        out: list[JobIn] = []
-        for item in root.findall(".//item")[:120]:
-            title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
+    FEED_URLS = [
+        "https://nodesk.co/remote-jobs/index.xml",
+        "https://nodesk.co/remote-jobs/engineering/index.xml",
+        "https://nodesk.co/remote-jobs/customer-support/index.xml",
+        "https://nodesk.co/remote-jobs/operations/index.xml",
+        "https://nodesk.co/remote-jobs/marketing/index.xml",
+        "https://nodesk.co/remote-jobs/design/index.xml",
+    ]
+
+    def _fetch_feed(self, url: str) -> list[JobIn]:
+        r = http_get(url, timeout=12)
+        if r.status_code != 200:
+            return []
+        soup = BeautifulSoup(r.text, "html.parser")
+        jobs: list[JobIn] = []
+        for item in soup.find_all("item")[:50]:
+            t_el = item.find("title")
+            l_el = item.find("link") or item.find("guid")
+            p_el = item.find("pubdate")
+            d_el = item.find("description")
+            title = t_el.get_text(" ", strip=True) if t_el else ""
+            link = l_el.get_text(strip=True) if l_el else ""
+            if not link and l_el and l_el.next_sibling:
+                link = str(l_el.next_sibling).strip()
             if not title or not link:
                 continue
-            out.append(
+            jobs.append(
                 JobIn(
                     title=title,
                     company="NoDesk",
@@ -81,11 +98,33 @@ class NoDeskScraper(BaseScraper):
                     source_id=self.id,
                     source_name=self.name,
                     url=link,
-                    posted_at=item.findtext("pubDate"),
-                    description=item.findtext("description") or "",
+                    posted_at=p_el.get_text(strip=True) if p_el else None,
+                    description=d_el.get_text(" ", strip=True) if d_el else "",
                     tags=["NoDesk"],
                 )
             )
+        return jobs
+
+    def fetch(self, ctx: SourceContext) -> list[JobIn]:
+        out: list[JobIn] = []
+        seen: set[str] = set()
+        any_ok = False
+        last_err: Exception | None = None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [ex.submit(self._fetch_feed, u) for u in self.FEED_URLS]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    batch = fut.result()
+                    if batch:
+                        any_ok = True
+                    for j in batch:
+                        if j.url not in seen:
+                            seen.add(j.url)
+                            out.append(j)
+                except Exception as e:
+                    last_err = e
+        if not any_ok and last_err:
+            raise last_err
         return out
 
 
@@ -182,23 +221,31 @@ class BerlinStartupJobsScraper(BaseScraper):
     supports_query = False
     regions = ["Europa", "Worldwide"]
 
-    def fetch(self, ctx: SourceContext) -> list[JobIn]:
-        r = http_get(self.health_url, timeout=14)
-        r.raise_for_status()
-        root = ET.fromstring(r.content)
-        out: list[JobIn] = []
-        for item in root.findall(".//item")[:80]:
-            raw_title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
+    def _fetch_page(self, page: int) -> list[JobIn]:
+        url = self.health_url if page == 1 else f"{self.health_url}?paged={page}"
+        r = http_get(url, timeout=12)
+        if r.status_code != 200:
+            return []
+        # BeautifulSoup evita fallos por entidades HTML sin escapar en páginas 2+
+        soup = BeautifulSoup(r.text, "html.parser")
+        jobs: list[JobIn] = []
+        for item in soup.find_all("item")[:40]:
+            t_el = item.find("title")
+            l_el = item.find("link") or item.find("guid")
+            p_el = item.find("pubdate")
+            d_el = item.find("description")
+            raw_title = t_el.get_text(" ", strip=True) if t_el else ""
+            link = l_el.get_text(strip=True) if l_el else ""
+            if not link and l_el and l_el.next_sibling:
+                link = str(l_el.next_sibling).strip()
             if not raw_title or not link:
                 continue
             parts = [p.strip() for p in raw_title.split("//", 1)]
             title = parts[0]
             company = parts[1] if len(parts) > 1 else "Startup EU"
-            cats = [c.text.strip() for c in item.findall("category") if c.text]
-            desc = item.findtext("description") or ""
-            # No hardcodear "Remoto" en Berlin Startup Jobs: dejar que el clasificador lea título/categorías/descripción
-            out.append(
+            cats = [c.get_text(strip=True) for c in item.find_all("category") if c.get_text(strip=True)]
+            desc = d_el.get_text(" ", strip=True) if d_el else ""
+            jobs.append(
                 JobIn(
                     title=title,
                     company=company,
@@ -206,11 +253,33 @@ class BerlinStartupJobsScraper(BaseScraper):
                     source_id=self.id,
                     source_name=self.name,
                     url=link,
-                    posted_at=item.findtext("pubDate"),
+                    posted_at=p_el.get_text(strip=True) if p_el else None,
                     description=f"{desc} {' '.join(cats)}".strip(),
                     tags=cats[:6],
                 )
             )
+        return jobs
+
+    def fetch(self, ctx: SourceContext) -> list[JobIn]:
+        out: list[JobIn] = []
+        seen: set[str] = set()
+        any_ok = False
+        last_err: Exception | None = None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(self._fetch_page, p) for p in (1, 2, 3, 4)]
+            for fut in concurrent.futures.as_completed(futs):
+                try:
+                    batch = fut.result()
+                    if batch:
+                        any_ok = True
+                    for j in batch:
+                        if j.url not in seen:
+                            seen.add(j.url)
+                            out.append(j)
+                except Exception as e:
+                    last_err = e
+        if not any_ok and last_err:
+            raise last_err
         return out
 
 

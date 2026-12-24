@@ -19,21 +19,27 @@ class GreenhouseATSScraper(BaseScraper):
 
     BOARDS: list[tuple[str, str]] = [
         ("gitlab", "GitLab"),
-        ("b12", "B12"),
-        ("wikimedia", "Wikimedia Foundation"),
         ("canonical", "Canonical"),
-        ("remotecom", "Remote.com"),
+        ("wikimedia", "Wikimedia Foundation"),
         ("mozilla", "Mozilla"),
         ("datadog", "Datadog"),
         ("cloudflare", "Cloudflare"),
+        ("vercel", "Vercel"),
+        ("stripe", "Stripe"),
+        ("dropbox", "Dropbox"),
+        ("elastic", "Elastic"),
+        ("duolingo", "Duolingo"),
+        ("b12", "B12"),
     ]
 
     def _fetch_board(self, slug: str, company: str) -> tuple[bool, list[JobIn]]:
         r = http_get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs", params={"content": "false"}, timeout=9)
         if r.status_code != 200:
             return False, []
+        raw_items = r.json().get("jobs", [])
+        raw_items.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
         jobs: list[JobIn] = []
-        for item in r.json().get("jobs", [])[:35]:
+        for item in raw_items[:25]:
             loc = (item.get("location") or {}).get("name") or "Global"
             url = item.get("absolute_url") or ""
             title = item.get("title") or ""
@@ -79,16 +85,18 @@ class LeverATSScraper(BaseScraper):
     name = "Lever (ATS Directo)"
     category = "ATS Directos (Sin Intermediarios)"
     description = "API pública JSON de Lever para carreras directas en empresas remotas y tech."
-    health_url = "https://api.lever.co/v0/postings/spotify?mode=json&limit=1"
+    health_url = "https://api.lever.co/v0/postings/palantir?mode=json&limit=1"
     supports_query = False
     regions = ["Worldwide", "Norteamérica", "Europa", "LATAM"]
 
     BOARDS: list[tuple[str, str]] = [
-        ("spotify", "Spotify"),
-        ("plaid", "Plaid"),
-        ("vimeo", "Vimeo"),
-        ("netflix", "Netflix"),
         ("palantir", "Palantir"),
+        ("zoox", "Zoox"),
+        ("crypto", "Crypto.com"),
+        ("ro", "Ro"),
+        ("coupa", "Coupa"),
+        ("outreach", "Outreach"),
+        ("wealthfront", "Wealthfront"),
     ]
 
     def _fetch_board(self, slug: str, company: str) -> tuple[bool, list[JobIn]]:
@@ -98,8 +106,9 @@ class LeverATSScraper(BaseScraper):
         items = r.json()
         if not isinstance(items, list):
             return False, []
+        items.sort(key=lambda x: int(x.get("createdAt") or 0), reverse=True)
         jobs: list[JobIn] = []
-        for item in items[:30]:
+        for item in items[:25]:
             cats = item.get("categories") or {}
             loc = cats.get("location") or "Global"
             commitment = cats.get("commitment") or ""
@@ -160,18 +169,25 @@ class AshbyATSScraper(BaseScraper):
     BOARDS: list[tuple[str, str]] = [
         ("linear", "Linear"),
         ("notion", "Notion"),
-        ("vercel", "Vercel"),
         ("supabase", "Supabase"),
-        ("deel", "Deel"),
         ("posthog", "PostHog"),
+        ("openai", "OpenAI"),
+        ("perplexity", "Perplexity"),
+        ("cohere", "Cohere"),
+        ("elevenlabs", "ElevenLabs"),
+        ("replit", "Replit"),
+        ("kraken.com", "Kraken"),
+        ("modal", "Modal"),
     ]
 
     def _fetch_board(self, slug: str, company: str) -> tuple[bool, list[JobIn]]:
         r = http_get(f"https://api.ashbyhq.com/posting-api/job-board/{slug}", timeout=9)
         if r.status_code != 200:
             return False, []
+        raw_items = r.json().get("jobs", [])
+        raw_items.sort(key=lambda x: str(x.get("publishedAt") or ""), reverse=True)
         jobs: list[JobIn] = []
-        for item in r.json().get("jobs", [])[:35]:
+        for item in raw_items[:25]:
             url = item.get("jobUrl") or item.get("applyUrl") or ""
             title = item.get("title") or ""
             if not url or not title:

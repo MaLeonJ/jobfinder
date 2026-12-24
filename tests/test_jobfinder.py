@@ -362,3 +362,35 @@ def test_api_endpoints_health_and_exporters(tmp_path: Path):
     md_text = export_markdown(q.json()["jobs"])
     assert "Ventas Online" in csv_text
     assert "| Estado | Fecha |" in md_text
+
+
+def test_compute_job_id_preserves_identity_query_params():
+    from app.filters import compute_job_id
+
+    # Indeed (?jk=), Glassdoor (?jl=) y Hacker News (?id=) deben generar IDs distintos por oferta
+    assert compute_job_id("https://www.indeed.com/viewjob?jk=aaa111", "Dev", "A") != compute_job_id(
+        "https://www.indeed.com/viewjob?jk=bbb222", "Dev", "B"
+    )
+    # Parámetros de tracking se siguen ignorando sin duplicar la misma vacante
+    assert compute_job_id(
+        "https://www.indeed.com/viewjob?jk=aaa111&utm_source=email&vjs=3", "Dev", "A"
+    ) == compute_job_id("https://www.indeed.com/viewjob?jk=aaa111", "Dev", "A")
+
+    assert compute_job_id("https://www.glassdoor.com/job-listing/j?jl=1001", "Dev", "A") != compute_job_id(
+        "https://www.glassdoor.com/job-listing/j?jl=1002", "Dev", "B"
+    )
+    assert compute_job_id("https://news.ycombinator.com/item?id=50841946", "Dev", "A") != compute_job_id(
+        "https://news.ycombinator.com/item?id=50737649", "Dev", "B"
+    )
+
+    # Compatibilidad con URLs existentes donde el ID ya está en el path
+    assert compute_job_id(
+        "https://boards.greenhouse.io/cloudflare/jobs/6557318?gh_jid=6557318", "Dev", "CF"
+    ) == compute_job_id("https://boards.greenhouse.io/cloudflare/jobs/6557318", "Dev", "CF")
+    assert compute_job_id(
+        "https://weworkremotely.com/remote-jobs/test-role?utm_source=rss", "Dev", "WWR"
+    ) == compute_job_id("https://weworkremotely.com/remote-jobs/test-role", "Dev", "WWR")
+    # Greenhouse embebido sin ID en el path sí distingue por ?gh_jid=
+    assert compute_job_id("https://acme.com/careers?gh_jid=111", "Dev", "Acme") != compute_job_id(
+        "https://acme.com/careers?gh_jid=222", "Dev", "Acme"
+    )

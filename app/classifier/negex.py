@@ -43,11 +43,15 @@ PRE_NEGATION_RE = re.compile(
     re.I,
 )
 
-# Negación justo después del término
+# Negación justo después del término (permite pares como "remote and hybrid work is not guaranteed")
 POST_NEGATION_RE = re.compile(
-    r"^\s*(?:is\s+|are\s+|work\s+is\s+|position\s+is\s+|role\s+is\s+)?(?:"
+    r"^\s*(?:(?:and|or|/)\s+(?:hybrid|remote|telework|h[ií]brid[oa]|remot[eo])\s+)?"
+    r"(?:(?:work|options?|arrangements?|positions?|roles?|schedules?|trabajo|modalidad)\s+){0,2}"
+    r"(?:(?:is|are|may\s+be|es|son)\s+)?"
+    r"(?:"
     r"not\s+available|not\s+allowed|not\s+permitted|not\s+possible|not\s+offered|not\s+supported|"
-    r"unavailable|prohibited|no\s+disponible|no\s+permitido|no\s+aplica|no\s+habilitado"
+    r"not\s+guaranteed|not\s+approved|not\s+an\s+option|not\s+eligible|"
+    r"unavailable|prohibited|no\s+disponible|no\s+permitid[oa]|no\s+aplica|no\s+habilitad[oa]|no\s+garantizad[oa]"
     r")\b",
     re.I,
 )
@@ -194,7 +198,7 @@ def analyze_pattern_matches(
         # 2. Enmascaro frases tipo "sin experiencia" o "not guaranteed" antes de buscar negaciones reales
         left_clean = IGNORE_NEGATION_PHRASES_RE.sub(" ", left).strip()
         left_probe = f"{left_clean} " if left_clean else ""
-        post_window = _head_words(right, 5)
+        post_window = _head_words(right, 7)
 
         if PRE_NEGATION_RE.search(left_probe) or POST_NEGATION_RE.search(post_window):
             out.append(ContextMatch(text=matched, polarity="negated", clause=clause))

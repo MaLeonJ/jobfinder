@@ -14,6 +14,7 @@ from app.filters import (
     CompiledFilter,
     WINDOW_HOURS,
     build_search_blob,
+    clean_html,
     detect_region_and_country,
     detect_work_mode,
     extract_auto_tags,
@@ -501,7 +502,7 @@ class Database:
                     continue
 
                 title = CDATA_RE.sub(r"\1", r["title"] or "").strip()
-                desc = CDATA_RE.sub(r"\1", r["description"] or "").strip()
+                desc = clean_html(r["description"] or "", max_len=2400)
                 loc = r["location"] or ""
                 src = r["source_id"] or ""
 
@@ -530,12 +531,19 @@ class Database:
                 raw_tags = json.loads(r["tags_json"] or "[]")
                 new_tags = extract_auto_tags(title, desc, raw_tags)
                 region, country = detect_region_and_country(loc, desc, src)
+                prev_reasons = prev_meta.get("reasons") or []
+                raw_is_remote = None
+                if any("Marcado como remoto por el portal" in str(x) for x in prev_reasons):
+                    raw_is_remote = True
+                elif any("Marcado como presencial por el portal" in str(x) for x in prev_reasons):
+                    raw_is_remote = False
                 cls = classify_job(
                     title=title,
                     location=loc,
                     description=desc,
                     source_id=src,
                     salary=r["salary"] or "",
+                    raw_is_remote=raw_is_remote,
                 )
                 chash = compute_content_hash(r["company"], title)
                 blob = build_search_blob(title, r["company"], loc, desc, new_tags)

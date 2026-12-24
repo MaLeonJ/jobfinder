@@ -9,6 +9,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from dateutil import parser as dateutil_parser
 
@@ -19,6 +20,8 @@ from app.models import FilterRequest, JobIn
 
 TAG_STRIP_RE = re.compile(r"<[^>]+>")
 CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.S)
+MD_SEP_RE = re.compile(r"[=\-_~*]{4,}")
+MD_BOLD_RE = re.compile(r"\*\*|__|(?<!\S)#{1,6}\s+")
 WS_RE = re.compile(r"\s+")
 
 # Detección de horario (jornada)
@@ -287,8 +290,8 @@ def build_search_blob(title: str, company: str, location: str, description: str,
 
 
 def extract_auto_tags(title: str, description: str, raw_tags: list[str]) -> list[str]:
-    """Analiza título y descripción para etiquetar tecnologías (C#, C++, .NET, Python, etc.) y roles clave."""
-    text = f"{title} {' '.join(raw_tags or [])} {description[:1400]}"
+    """Analiza título y descripción completa para etiquetar tecnologías (C#, C++, .NET, Python, etc.) y roles clave."""
+    text = f"{title} {' '.join(raw_tags or [])} {description}"
     found: list[str] = []
     seen: set[str] = set()
 
@@ -299,38 +302,88 @@ def extract_auto_tags(title: str, description: str, raw_tags: list[str]) -> list
                 seen.add(low)
                 found.append(label)
 
-    # Conservo también etiquetas originales útiles que no estén repetidas ni sean genéricas
-    noise = {"remote", "direct", "linkedin", "indeed", "remotive", "jobspresso", "nodesk", "wwr", "anywhere"}
+    # Conservo también etiquetas originales útiles descartando nombres de portales o países ya mostrados arriba
+    noise = {
+        "remote", "direct", "linkedin", "indeed", "glassdoor", "remotive", "jobspresso",
+        "nodesk", "wwr", "anywhere", "computrabajo", "adzuna", "infoempleo", "jobsora",
+        "greenhouse", "lever", "ashby", "hacker news", "reddit",
+        "united states", "usa", "mexico", "méxico", "spain", "españa", "colombia",
+        "chile", "argentina", "peru", "perú", "venezuela", "canada", "canadá",
+        "united kingdom", "germany", "alemania", "latam", "worldwide", "global",
+    }
     for t in raw_tags or []:
         ts = str(t).strip()
         low = ts.lower()
         if ts and low not in seen and low not in noise and len(ts) <= 30:
             seen.add(low)
             found.append(ts)
-    return found[:10]
+    return found[:12]
 
 
 def clean_html(raw: str, max_len: int = 2400) -> str:
-    """Limpia etiquetas HTML y CDATA de las descripciones y recorta si son muy largas."""
+    """Limpia etiquetas HTML, CDATA y ruido Markdown (===, ---, **) de las descripciones."""
     if not raw:
         return ""
     txt = CDATA_RE.sub(r"\1", str(raw))
     txt = html.unescape(TAG_STRIP_RE.sub(" ", txt))
+    txt = MD_SEP_RE.sub(" ", txt)
+    txt = MD_BOLD_RE.sub("", txt)
     txt = WS_RE.sub(" ", txt).strip()
     if len(txt) > max_len:
         return txt[: max_len - 3].rstrip() + "..."
     return txt
 
 
+# Parámetros de query que identifican una vacante específica (no tracking)
+IDENTITY_QUERY_PARAMS = {
+    "jk",            # Indeed (?jk=...)
+    "jl",            # Glassdoor (?jl=...)
+    "id",            # Hacker News (?id=...) y portales genéricos
+    "job_id",
+    "jobid",
+    "jid",
+    "gh_jid",        # Greenhouse embebido (?gh_jid=...)
+    "ashby_jid",     # Ashby embebido
+    "currentjobid",  # LinkedIn collections (?currentJobId=...)
+    "vacancy",
+    "vacancy_id",
+    "offer",
+    "offer_id",
+    "posting_id",
+    "ad_id",
+    "req_id",
+}
+
+
 def compute_job_id(url: str, title: str, company: str) -> str:
-    """Genera un ID único por URL (sin parámetros) para evitar duplicados entre corridas."""
-    clean_u = (url or "").split("?")[0].split("#")[0].strip().lower().rstrip("/")
-    if clean_u:
-        key = f"url:{clean_u}"
-    else:
-        t = re.sub(r"\W+", "", strip_accents(title))
-        c = re.sub(r"\W+", "", strip_accents(company))
-        key = f"tc:{t}|{c}"
+    """Genera un ID único por URL preservando parámetros identificadores (?jk=, ?jl=, ?id=) y limpiando tracking."""
+    raw_u = (url or "").strip()
+    if raw_u:
+        parts = urlsplit(raw_u)
+        if parts.scheme and parts.netloc:
+            base = f"{parts.scheme}://{parts.netloc}{parts.path}".lower().rstrip("/")
+        else:
+            base = raw_u.split("?")[0].split("#")[0].strip().lower().rstrip("/")
+        if base:
+            kept: list[tuple[str, str]] = []
+            for k, v in parse_qsl(parts.query, keep_blank_values=False):
+                kl = k.lower()
+                val = v.strip()
+                if kl in IDENTITY_QUERY_PARAMS and val:
+                    # Si gh_jid ya viene en el path (/jobs/12345?gh_jid=12345), mantengo compatibilidad con IDs previos
+                    if kl == "gh_jid" and f"/{val.lower()}" in parts.path.lower():
+                        continue
+                    kept.append((kl, val))
+            if kept:
+                kept.sort()
+                clean_u = f"{base}?{urlencode(kept)}"
+            else:
+                clean_u = base
+            key = f"url:{clean_u}"
+            return hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
+    t = re.sub(r"\W+", "", strip_accents(title))
+    c = re.sub(r"\W+", "", strip_accents(company))
+    key = f"tc:{t}|{c}"
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
 
 
@@ -688,18 +741,19 @@ class CompiledFilter:
         return True
 
     def score_relevance(self, job: dict[str, Any]) -> int:
-        """Prioriza vacantes donde la tecnología o palabra clave aparece en el título o etiquetas."""
+        """Prioriza vacantes donde las palabras clave aparecen en el título o etiquetas y premia más coincidencias."""
         if not self.include_terms and not self.query_term:
             return 0
         title_norm = strip_accents(job.get("title", ""))
         tags_norm = strip_accents(" ".join(job.get("tags") or []))
+        desc_norm = strip_accents(job.get("description", ""))
         score = 0
         for ct in self.include_terms:
             if _compiled_matches(ct, title_norm):
-                score += 10
+                score += 12
             elif _compiled_matches(ct, tags_norm):
                 score += 5
-            else:
+            elif _compiled_matches(ct, desc_norm):
                 score += 1
         if self.query_term and _compiled_matches(self.query_term, title_norm):
             score += 8

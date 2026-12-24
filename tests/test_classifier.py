@@ -116,6 +116,31 @@ def test_misleading_remote_phrases_and_hybrid_combinations():
     assert j_pres_tele["work_mode"] == "Híbrido"
     assert j_pres_tele["classification_meta"]["contradictions"] == []
 
+    # Disclaimer "remote and hybrid work is not guaranteed" + is_remote=False -> En sitio (no Híbrido)
+    j_not_guaranteed = enrich_job(
+        JobIn(
+            title="Part-time Chemical Engineering Research Assistant",
+            company="Penn State University",
+            location="University Park, PA, USA",
+            source_id="indeed",
+            source_name="Indeed",
+            url="https://www.indeed.com/viewjob?jk=pennstate123",
+            description=(
+                "**APPLICATION INSTRUCTIONS:** " + ("=" * 400) + " "
+                "**Approval of remote and hybrid work is not guaranteed regardless of work location.** "
+                + ("x " * 700)
+                + "Job duties will be to help make newly developed software available in Python."
+            ),
+            tags=["Indeed", "United States"],
+            raw_is_remote=False,
+        )
+    )
+    assert j_not_guaranteed["work_mode"] == "En sitio"
+    assert "Python" in j_not_guaranteed["tags"]
+    assert "United States" not in j_not_guaranteed["tags"]
+    assert "====" not in j_not_guaranteed["description"]
+    assert "**" not in j_not_guaranteed["description"]
+
     # Retiros anuales presenciales no convierten un puesto 100% remoto en presencial
     j_retreat = enrich_job(
         JobIn(
