@@ -102,7 +102,9 @@ const ICON_SUN = `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path 
 function setThemeDOM(theme) {
   const isDark = theme === "dark";
   document.documentElement.setAttribute("data-theme", isDark ? "dark" : "light");
-  $("btn-theme-toggle").innerHTML = isDark ? `${ICON_SUN}<span>Modo claro</span>` : `${ICON_MOON}<span>Modo oscuro</span>`;
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.setAttribute("content", isDark ? "#121418" : "#f4f5f7");
+  $("btn-theme-toggle").innerHTML = isDark ? `${ICON_SUN}<span>Claro</span>` : `${ICON_MOON}<span>Oscuro</span>`;
   try {
     localStorage.setItem("jobfinder_theme", isDark ? "dark" : "light");
   } catch (_) {}
@@ -182,9 +184,9 @@ function renderSources() {
   }).length;
 
   $("badge-sources").textContent = `${selCount}/${healthyCount}`;
-  $("sidebar-sources-text").textContent = `${selCount} fuentes seleccionadas`;
+  $("sidebar-sources-text").textContent = `${selCount} fuentes activas`;
   $("sources-summary-count").textContent =
-    `${selCount} seleccionadas · ${healthyCount} disponibles` +
+    `${selCount} marcadas · ${healthyCount} activas` +
     (errCount > 0 ? ` · ${errCount} sin respuesta` : "");
 
   container.innerHTML = Object.entries(groups)
@@ -227,7 +229,7 @@ function renderSources() {
         <div class="source-category">
           <div class="source-cat-header">
             <span>${escapeHtml(cat)}</span>
-            <span style="font-family:var(--font-mono); font-weight:500;">${catHealthy}/${list.length} disponibles</span>
+            <span class="source-cat-count">${catHealthy}/${list.length} activas</span>
           </div>
           <div class="source-grid">${cards}</div>
         </div>
@@ -239,7 +241,7 @@ function renderSources() {
 async function runHealthCheck() {
   const btn = $("btn-check-health");
   btn.disabled = true;
-  btn.textContent = "Verificando...";
+  btn.textContent = "Comprobando…";
   try {
     const res = await api("/api/sources/check", { method: "POST", body: JSON.stringify({}) });
     state.sources = res.sources || [];
@@ -248,13 +250,13 @@ async function runHealthCheck() {
     });
     renderSources();
     showToast(
-      `Verificación lista: ${res.healthy_count} disponibles, ${res.unhealthy_count} con error/deshabilitadas.`
+      `Fuentes comprobadas: ${res.healthy_count} activas, ${res.unhealthy_count} sin respuesta.`
     );
   } catch (e) {
-    showToast(`Error verificando fuentes: ${e.message}`);
+    showToast(`Error comprobando fuentes: ${e.message}`);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Verificar disponibilidad";
+    btn.textContent = "Comprobar fuentes";
   }
 }
 
@@ -305,18 +307,14 @@ function renderTagChips() {
     .join("");
 
   const hint = $("exclusive-hint");
-  if (state.filters.exclusive_tags) {
-    if (inc.length >= 2) {
-      hint.textContent = `Activado: exige ${inc.map((x) => `"${x}"`).join(" y ")}.`;
-    } else {
-      hint.textContent = "Activado: solo muestra vacantes que contengan todas las palabras.";
-    }
+  if (inc.length >= 2) {
+    hint.style.display = "block";
+    hint.textContent = state.filters.exclusive_tags
+      ? `Debe incluir: ${inc.join(" + ")}`
+      : `Cualquiera de: ${inc.join(" o ")}`;
   } else {
-    if (inc.length >= 2) {
-      hint.textContent = `Desactivado: coincide con ${inc.map((x) => `"${x}"`).join(" o ")}.`;
-    } else {
-      hint.textContent = "Desactivado: muestra vacantes con cualquiera de las palabras.";
-    }
+    hint.style.display = "none";
+    hint.textContent = "";
   }
 }
 
@@ -395,7 +393,7 @@ async function queryJobs() {
     state.jobs = data.jobs || [];
     state.jobsById = new Map(state.jobs.map((j) => [j.id, j]));
     state.visibleLimit = PAGE_SIZE;
-    $("result-count").textContent = `${data.matched} vacantes (de ${data.total_in_db} guardadas)`;
+    $("result-count").textContent = `${data.matched.toLocaleString("es")} de ${data.total_in_db.toLocaleString("es")}`;
     $("badge-search").textContent = String(data.matched);
     renderJobsTable($("jobs-container"), state.jobs, state.visibleLimit, false);
     refreshStatsBadges();
@@ -435,37 +433,31 @@ function buildConfidenceBadgesHTML(j) {
   return parts.join("");
 }
 
+function buildWorkModePillHTML(workMode) {
+  const wm = workMode || "Remoto";
+  const cls = wm === "Remoto" ? "is-remote" : wm === "Híbrido" ? "is-hybrid" : "is-onsite";
+  return `<span class="work-mode-tag ${cls}"><span class="mode-dot" aria-hidden="true"></span>${escapeHtml(wm)}</span>`;
+}
+
 function buildExpandRowHTML(j) {
   const dateStr = formatJobDate(j.posted_at);
-  const dateDisplay = j.date_estimated ? `Sin fecha en el portal (vista ${dateStr})` : dateStr;
+  const dateDisplay = j.date_estimated ? `vista ${dateStr}` : dateStr;
   const meta = j.classification_meta || {};
   const wmPct = Math.round((typeof j.work_mode_confidence === "number" ? j.work_mode_confidence : 0.5) * 100);
   const modPct = Math.round((typeof j.modality_confidence === "number" ? j.modality_confidence : 0.5) * 100);
   const reasons = Array.isArray(meta.reasons) ? meta.reasons : [];
   const contradictions = Array.isArray(meta.contradictions) ? meta.contradictions : [];
 
-  const diagHtml =
-    contradictions.length || reasons.length
-      ? `<div class="cls-diagnostic-box ${contradictions.length ? "has-alert" : ""}">
-          ${
-            contradictions.length
-              ? `<div class="cls-alert-line"><strong>Alerta detectada:</strong> ${escapeHtml(contradictions.join(" · "))}</div>`
-              : ""
-          }
-          ${
-            reasons.length
-              ? `<div class="cls-reasons-line"><strong>Evidencia (${wmPct}% modalidad · ${modPct}% horario):</strong> ${escapeHtml(reasons.slice(0, 4).join(" · "))}</div>`
-              : ""
-          }
-        </div>`
-      : "";
+  const alertHtml = contradictions.length
+    ? `<div class="expand-alert-banner"><strong>Revisar:</strong> ${escapeHtml(contradictions.join(" · "))}</div>`
+    : "";
 
   const techTagsHtml = (j.tags || []).length
     ? `<div class="tech-tags-row">
-        <span style="font-size:11.5px; color:var(--text-secondary); font-weight:600;">Detectado:</span>
         ${(j.tags || []).map((t) => `<span class="badge badge-tech">${escapeHtml(t)}</span>`).join("")}
       </div>`
     : "";
+
   const hasTrackerMeta = Boolean(j.followup_date || j.notes || (state.enableCv && j.cv_used));
   const trackerInfoHtml = hasTrackerMeta
     ? `<div class="expand-note-box">
@@ -475,31 +467,29 @@ function buildExpandRowHTML(j) {
       </div>`
     : "";
 
+  const diagSummary = contradictions.length
+    ? `Corregir etiqueta o ver evidencia (${wmPct}% / ${modPct}%)`
+    : "Corregir etiqueta o ver evidencia";
+
+  const evidenceLine = reasons.length
+    ? `<div class="cls-reasons-line">Confianza ${wmPct}% modalidad · ${modPct}% horario — ${escapeHtml(reasons.slice(0, 4).join(" · "))}</div>`
+    : "";
+
   return `
     <tr class="job-expand-row" data-expand-for="${escapeHtml(j.id)}">
-      <td colspan="5">
+      <td colspan="4">
         <div class="expand-panel">
-          <div class="expand-meta-grid">
-            <span><strong>Publicada:</strong> ${escapeHtml(dateDisplay)}</span>
-            <span><strong>Modalidad:</strong> ${escapeHtml(j.work_mode || "Remoto")} (${wmPct}%)</span>
-            <span><strong>Región:</strong> ${escapeHtml(j.region)} (${escapeHtml(j.country)})</span>
-            <span><strong>Idioma:</strong> ${escapeHtml(j.language)}</span>
-            <span><strong>Fuente:</strong> ${escapeHtml(j.source_name)}</span>
-            ${j.salary ? `<span><strong>Salario:</strong> ${escapeHtml(j.salary)}</span>` : ""}
+          <div class="expand-meta-line">
+            <span>${escapeHtml(j.region)}${j.country && j.country !== "Global" ? ` · ${escapeHtml(j.country)}` : ""}</span>
+            <span>Idioma: <strong>${escapeHtml(j.language)}</strong></span>
+            <span>Fuente: <strong>${escapeHtml(j.source_name)}</strong></span>
+            <span>Publicada: <strong>${escapeHtml(dateDisplay)}</strong></span>
+            ${j.salary ? `<span>Salario: <strong>${escapeHtml(j.salary)}</strong></span>` : ""}
           </div>
-          ${diagHtml}
+          ${alertHtml}
           ${techTagsHtml}
-          <div class="expand-desc">${escapeHtml(j.description || "Esta plataforma no incluye la descripción en el listado rápido. Pulsa «Verificar oferta» o «Abrir oferta» para verla completa.")}</div>
+          <div class="expand-desc">${escapeHtml(j.description || "Esta fuente no incluye la descripción completa en el listado. Usa «Verificar oferta» o «Abrir oferta» para leerla.")}</div>
           ${trackerInfoHtml}
-          <div class="feedback-strip">
-            <span class="feedback-label">¿Etiqueta incorrecta? Corrige en 1 clic:</span>
-            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="work_mode" data-fb-val="En sitio">Es Presencial</button>
-            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="work_mode" data-fb-val="Híbrido">Es Híbrido</button>
-            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="work_mode" data-fb-val="Remoto">Es Remoto</button>
-            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="modality" data-fb-val="Full-Time">Es Full-Time</button>
-            <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="modality" data-fb-val="Part-Time">Es Part-Time</button>
-            <button class="feedback-btn feedback-btn-danger" data-fb-job="${escapeHtml(j.id)}" data-fb-field="spam" data-fb-val="spam">Spam/Agencia</button>
-          </div>
           <div class="expand-actions">
             <div class="expand-actions-left">
               <button class="btn btn-sm" data-action-save="${escapeHtml(j.id)}">Guardar</button>
@@ -508,10 +498,24 @@ function buildExpandRowHTML(j) {
               <button class="btn btn-danger-soft btn-sm" data-action-discard="${escapeHtml(j.id)}">Descartar</button>
             </div>
             <div class="expand-actions-right">
-              <button class="btn btn-sm" data-verify-job="${escapeHtml(j.id)}" title="Consulta la página real de la oferta para leer JSON-LD y descripción completa">Verificar oferta</button>
+              <button class="btn btn-ghost btn-sm" data-verify-job="${escapeHtml(j.id)}" title="Abre la página oficial para verificar modalidad y descripción completa">Verificar oferta</button>
               <button class="btn btn-primary btn-sm" data-open-url="${escapeHtml(j.url)}">Abrir oferta</button>
             </div>
           </div>
+          <details class="diag-disclosure">
+            <summary>${escapeHtml(diagSummary)}</summary>
+            <div class="diag-body">
+              ${evidenceLine}
+              <div class="feedback-strip">
+                <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="work_mode" data-fb-val="En sitio">Es Presencial</button>
+                <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="work_mode" data-fb-val="Híbrido">Es Híbrido</button>
+                <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="work_mode" data-fb-val="Remoto">Es Remoto</button>
+                <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="modality" data-fb-val="Full-Time">Es Full-Time</button>
+                <button class="feedback-btn" data-fb-job="${escapeHtml(j.id)}" data-fb-field="modality" data-fb-val="Part-Time">Es Part-Time</button>
+                <button class="feedback-btn feedback-btn-danger" data-fb-job="${escapeHtml(j.id)}" data-fb-field="spam" data-fb-val="spam">Marcar spam</button>
+              </div>
+            </div>
+          </details>
         </div>
       </td>
     </tr>
@@ -521,50 +525,55 @@ function buildExpandRowHTML(j) {
 function buildMainRowHTML(j, isTrackerView) {
   const isExpanded = state.expandedIds.has(j.id);
   const dateStr = formatJobDate(j.posted_at);
-  const dateRowHtml = j.date_estimated
-    ? `<div style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);" title="El portal no incluyó fecha; se muestra el día en que se detectó">vista ${escapeHtml(dateStr)}</div>`
-    : `<div style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">${escapeHtml(dateStr)}</div>`;
-  const modsHtml = (j.modalities || [])
-    .map((m) => `<span class="badge">${escapeHtml(m)}</span>`)
-    .join("");
+  const dateText = j.date_estimated ? `vista ${dateStr}` : dateStr;
+  const subParts = [...(j.modalities || [])];
+  if (j.language) subParts.push(j.language);
+  const subLine = subParts.join(" · ");
+
+  const inlineTags = (j.tags || []).slice(0, 3);
+  const inlineTagsHtml = inlineTags.length
+    ? `<div class="job-inline-tags">${inlineTags.map((t) => `<span class="inline-skill">${escapeHtml(t)}</span>`).join("")}</div>`
+    : "";
 
   const thirdCol = isTrackerView
     ? `<td>
-        <div style="font-size:12px; font-family:var(--font-mono); color:var(--text-primary);">
-          ${j.followup_date ? "Seguimiento: " + escapeHtml(j.followup_date) : "Sin fecha"}
-        </div>
-        ${state.enableCv && j.cv_used ? `<div style="font-size:11.5px; color:var(--text-secondary); margin-top:2px;">CV: ${escapeHtml(j.cv_used)}</div>` : ""}
-        ${j.notes ? `<div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">${escapeHtml(j.notes)}</div>` : ""}
+        <div class="source-col-name">${j.followup_date ? escapeHtml(j.followup_date) : "Sin fecha"}</div>
+        ${state.enableCv && j.cv_used ? `<div class="source-col-date">CV: ${escapeHtml(j.cv_used)}</div>` : ""}
+        ${j.notes ? `<div class="source-col-date">${escapeHtml(j.notes.slice(0, 64))}${j.notes.length > 64 ? "…" : ""}</div>` : ""}
       </td>`
     : `<td>
-        <div style="font-size:12px;">${escapeHtml(j.source_name)}</div>
-        ${dateRowHtml}
-        ${j.salary ? `<div style="font-size:11.5px; color:var(--ok-text); margin-top:2px;">${escapeHtml(j.salary)}</div>` : ""}
+        <div class="source-col-name">${escapeHtml(j.source_name)}</div>
+        <div class="source-col-date" ${j.date_estimated ? 'title="El portal no informó fecha; se muestra cuándo se detectó"' : ""}>${escapeHtml(dateText)}</div>
+        ${j.salary ? `<div class="source-col-salary">${escapeHtml(j.salary)}</div>` : ""}
       </td>`;
+
+  const statusHtml =
+    !isTrackerView && j.status === "Nueva"
+      ? `<span class="status-new-muted">—</span>`
+      : `<span class="status-pill" data-status="${escapeHtml(j.status)}">${escapeHtml(j.status)}</span>`;
 
   return `
     <tr class="job-main-row ${isExpanded ? "expanded" : ""}" data-row-id="${escapeHtml(j.id)}">
       <td>
-        <button class="job-title-btn" data-toggle-expand="${escapeHtml(j.id)}">${escapeHtml(j.title)}</button>
+        <div class="job-title-wrap">
+          <span class="row-chevron" aria-hidden="true">▸</span>
+          <button class="job-title-btn" data-toggle-expand="${escapeHtml(j.id)}" aria-expanded="${isExpanded ? "true" : "false"}">${escapeHtml(j.title)}</button>
+        </div>
         <div class="job-company">${escapeHtml(j.company)} · ${escapeHtml(j.location)}</div>
+        ${inlineTagsHtml}
       </td>
       <td>
-        <div class="meta-badges">
-          <span class="badge">${escapeHtml(j.work_mode || "Remoto")}</span>
-          ${buildConfidenceBadgesHTML(j)}
-          <span class="badge">${escapeHtml(j.region)}</span>
-          <span class="badge badge-lang">${escapeHtml(j.language)}</span>
-          ${modsHtml}
+        <div class="mode-cell">
+          <div class="mode-primary-row">
+            ${buildWorkModePillHTML(j.work_mode)}
+            ${buildConfidenceBadgesHTML(j)}
+          </div>
+          ${subLine ? `<div class="mode-sub-line">${escapeHtml(subLine)}</div>` : ""}
         </div>
       </td>
       ${thirdCol}
-      <td>
-        <span class="status-pill" data-status="${escapeHtml(j.status)}">${escapeHtml(j.status)}</span>
-      </td>
-      <td style="text-align:right; white-space:nowrap;">
-        <button class="btn btn-sm" data-toggle-expand="${escapeHtml(j.id)}" data-expand-btn="${escapeHtml(j.id)}">
-          ${isExpanded ? "Contraer ▴" : "Extender ▾"}
-        </button>
+      <td class="status-cell">
+        ${statusHtml}
       </td>
     </tr>
     ${isExpanded ? buildExpandRowHTML(j) : ""}
@@ -575,16 +584,16 @@ function renderJobsTable(container, jobs, limit, isTrackerView = false) {
   if (!jobs.length) {
     container.innerHTML = `
       <div class="empty-state">
-        <h3>${isTrackerView ? "Sin vacantes en esta categoría" : "No hay vacantes que coincidan con estos filtros"}</h3>
+        <h3>${isTrackerView ? "Aún no tienes vacantes aquí" : "Sin vacantes con estos filtros"}</h3>
         <p>${
           isTrackerView
-            ? "Extiende una oferta desde el Buscador y pulsa Guardar o Postular para llevar tu control aquí."
-            : "Ajusta los filtros de la izquierda, pulsa «Buscar en fuentes» para traer ofertas en vivo o carga «Datos demo» para probar."
+            ? "Abre cualquier oferta desde el Buscador y márcala como Guardada o Postulada para seguirla aquí."
+            : "Prueba ampliando la fecha o quitando alguna palabra clave, o pulsa «Buscar vacantes» para consultar nuevas ofertas."
         }</p>
         ${
           isTrackerView
             ? ""
-            : `<button class="btn btn-search-light btn-sm" data-empty-search="1">Buscar en fuentes seleccionadas</button>`
+            : `<button class="btn btn-primary btn-sm" data-empty-search="1">Buscar vacantes ahora</button>`
         }
       </div>
     `;
@@ -599,11 +608,10 @@ function renderJobsTable(container, jobs, limit, isTrackerView = false) {
     <table class="jobs-table">
       <thead>
         <tr>
-          <th>Vacante / Empresa</th>
-          <th>Modalidad / Horario</th>
-          <th>${isTrackerView ? "Seguimiento / Notas" : "Fuente / Fecha / Salario"}</th>
-          <th>Estado</th>
-          <th style="text-align:right;">Opciones</th>
+          <th>Vacante</th>
+          <th>Modalidad</th>
+          <th>${isTrackerView ? "Seguimiento" : "Fuente y fecha"}</th>
+          <th class="status-cell">Estado</th>
         </tr>
       </thead>
       <tbody>${rowsHtml}</tbody>
@@ -611,8 +619,8 @@ function renderJobsTable(container, jobs, limit, isTrackerView = false) {
     ${
       remaining > 0
         ? `<div class="load-more-wrap">
-            <button class="btn btn-sm" data-load-more="${isTrackerView ? "tracker" : "search"}">
-              Mostrar ${Math.min(PAGE_SIZE, remaining)} más (quedan ${remaining})
+            <button class="btn btn-subtle btn-sm" data-load-more="${isTrackerView ? "tracker" : "search"}">
+              Cargar ${Math.min(PAGE_SIZE, remaining)} más (${remaining} restantes)
             </button>
           </div>`
         : ""
@@ -629,7 +637,7 @@ function toggleExpandInPlace(container, jobId, isTrackerView) {
   const mainRow = container.querySelector(`tr.job-main-row[data-row-id="${CSS.escape(jobId)}"]`);
   if (!mainRow) return;
 
-  const btn = mainRow.querySelector(`[data-expand-btn="${CSS.escape(jobId)}"]`);
+  const titleBtn = mainRow.querySelector(".job-title-btn");
   const existing = mainRow.nextElementSibling;
   const isAlreadyOpen = existing && existing.matches(`tr.job-expand-row[data-expand-for="${CSS.escape(jobId)}"]`);
 
@@ -637,12 +645,12 @@ function toggleExpandInPlace(container, jobId, isTrackerView) {
     existing.remove();
     mainRow.classList.remove("expanded");
     state.expandedIds.delete(jobId);
-    if (btn) btn.textContent = "Extender ▾";
+    if (titleBtn) titleBtn.setAttribute("aria-expanded", "false");
   } else {
     mainRow.insertAdjacentHTML("afterend", buildExpandRowHTML(job));
     mainRow.classList.add("expanded");
     state.expandedIds.add(jobId);
-    if (btn) btn.textContent = "Contraer ▴";
+    if (titleBtn) titleBtn.setAttribute("aria-expanded", "true");
   }
 }
 
@@ -676,7 +684,14 @@ function appendNextPage(container, isTrackerView) {
 function attachTableDelegation(container, isTrackerView) {
   container.addEventListener("click", async (e) => {
     const target = e.target.closest("button");
-    if (!target) return;
+    if (!target) {
+      // Clic en cualquier parte de la fila principal despliega o contrae la oferta
+      const mainRow = e.target.closest("tr.job-main-row");
+      if (mainRow && mainRow.dataset.rowId) {
+        toggleExpandInPlace(container, mainRow.dataset.rowId, isTrackerView);
+      }
+      return;
+    }
 
     if (target.dataset.emptySearch) {
       triggerLiveSearch();
@@ -701,7 +716,7 @@ function attachTableDelegation(container, isTrackerView) {
     if (target.dataset.verifyJob) {
       const jid = target.dataset.verifyJob;
       target.disabled = true;
-      target.textContent = "Verificando...";
+      target.textContent = "Verificando…";
       try {
         const res = await api(`/api/jobs/${jid}/verify`, { method: "POST" });
         if (res.verified) {
@@ -900,7 +915,7 @@ function startSearchPolling() {
       const pct = Math.round((done / total) * 100);
       $("progress-fill").style.width = `${pct}%`;
       $("progress-label").textContent = st.running
-        ? `Consultando fuentes (${done}/${total})...`
+        ? `Consultando fuentes (${done}/${total})…`
         : `Búsqueda finalizada (${done}/${total} fuentes)`;
       $("progress-stats").textContent = `${st.total_raw || 0} leídas · ${st.total_new || 0} nuevas`;
 
@@ -982,17 +997,19 @@ async function loadTrackerJobs() {
 async function loadPresets() {
   const data = await api("/api/presets");
   const list = data.presets || [];
+  const countEl = $("presets-count");
+  if (countEl) countEl.textContent = String(list.length);
   const box = $("presets-list");
   if (!list.length) {
-    box.innerHTML = `<div style="font-size:11.5px; color:var(--text-muted);">Aún no tienes presets guardados.</div>`;
+    box.innerHTML = `<div style="font-size:12px; color:var(--text-muted);">Guarda tus filtros favoritos aquí.</div>`;
     return;
   }
   box.innerHTML = list
     .map(
       (p) => `
       <div class="preset-item">
-        <span class="preset-name" data-load-preset="${p.id}">${escapeHtml(p.name)}</span>
-        <button class="link-btn" style="color:var(--text-muted); text-decoration:none;" data-del-preset="${p.id}" title="Eliminar">&times;</button>
+        <button class="preset-name" data-load-preset="${p.id}">${escapeHtml(p.name)}</button>
+        <button class="link-btn" style="color:var(--text-muted); text-decoration:none;" data-del-preset="${p.id}" aria-label="Eliminar preset" title="Eliminar">&times;</button>
       </div>
     `
     )
@@ -1219,8 +1236,11 @@ async function init() {
   if ($("btn-reanalyze")) {
     $("btn-reanalyze").addEventListener("click", async () => {
       const btn = $("btn-reanalyze");
+      const menu = $("tools-menu");
+      if (menu) menu.removeAttribute("open");
       btn.disabled = true;
-      btn.textContent = "Reanalizando...";
+      btn.textContent = "Reanalizando…";
+      showToast("Reanalizando vacantes guardadas…");
       try {
         const res = await api("/api/reanalyze", { method: "POST" });
         showToast(
@@ -1231,10 +1251,25 @@ async function init() {
         showToast(`Error reanalizando BD: ${err.message}`);
       } finally {
         btn.disabled = false;
-        btn.textContent = "Reanalizar BD";
+        btn.textContent = "Reanalizar vacantes";
       }
     });
   }
+
+  // Cierra el menú Herramientas al hacer clic fuera o pulsar Escape
+  document.addEventListener("click", (e) => {
+    const menu = $("tools-menu");
+    if (menu && menu.hasAttribute("open") && !menu.contains(e.target)) {
+      menu.removeAttribute("open");
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      const menu = $("tools-menu");
+      if (menu && menu.hasAttribute("open")) menu.removeAttribute("open");
+      if ($("confirm-backdrop").classList.contains("open")) closeConfirmModal();
+    }
+  });
 
   $("btn-select-all-sources").addEventListener("click", () => {
     state.sources.forEach((s) => {
@@ -1272,9 +1307,19 @@ async function init() {
     queryJobs();
   });
   $("btn-save-preset").addEventListener("click", savePreset);
-  $("btn-export-csv").addEventListener("click", () => exportFiltered("csv"));
-  $("btn-export-md").addEventListener("click", () => exportFiltered("md"));
+  $("btn-export-csv").addEventListener("click", () => {
+    const menu = $("tools-menu");
+    if (menu) menu.removeAttribute("open");
+    exportFiltered("csv");
+  });
+  $("btn-export-md").addEventListener("click", () => {
+    const menu = $("tools-menu");
+    if (menu) menu.removeAttribute("open");
+    exportFiltered("md");
+  });
   $("btn-seed-demo").addEventListener("click", async () => {
+    const menu = $("tools-menu");
+    if (menu) menu.removeAttribute("open");
     const res = await api("/api/seed", { method: "POST" });
     showToast(`Cargadas ${res.inserted} vacantes demo nuevas (total BD: ${res.total}).`);
     state.filters.time_window = "7d";
